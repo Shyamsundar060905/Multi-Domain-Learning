@@ -36,19 +36,30 @@ about a minute:
    change side only and the teacher loss the reconstruction side only,
    per-dataset isolation, date-swap symmetry, and distillation without
    reconstruction or together with fusion is refused.
-10. tools/train_md.py end to end on tiny synthetic data: two datasets with
+10. Base-network improvements (--fuse-sum, --refine, --deep-sup): each
+   starts as a no-op (untrained change map = BaseNet's), the random stream
+   and every other starting weight are unchanged, parameter counts, the
+   deep-supervision heads are training only, which losses reach which
+   parts, per-dataset isolation, date-swap symmetry; the rotation keeps
+   image and label aligned and the colour jitter treats the dates separately
+   and never touches the label.
+11. tools/train_md.py end to end on tiny synthetic data: two datasets with
    every part on, a refused re-run, --resume, one dataset with every part
    off, one dataset with --recon, one with --recon and fusion at stage 2,
-   and one with --recon and --distill; the experiment header at the start
-   says what is on and the parameter counts.  A new run that stops before its first checkpoint (simulated out
+   one with --recon and --distill, and one with every base-network
+   improvement; the experiment header at the start says what is on and the
+   parameter counts.  A new run that stops before its first checkpoint (simulated out
    of GPU memory, Ctrl+C) removes its run folder so the same command runs
    again; one that stops later, or a resumed one, keeps it and resumes; a
-   file the script did not write is never deleted.
+   file the script did not write is never deleted.  tools/eval_md.py
+   rebuilds a finished run and its 'standard' score equals train_md.py's
+   test F1 (old and new runs), with test-time flips and a val threshold.
 """
 import contextlib
 import copy
 import io
 import os
+import random
 import re
 import shutil
 import sys
@@ -69,6 +80,7 @@ from torch.hub import load_state_dict_from_url  # noqa: E402
 from models.MobileNetV2 import MobileNetV2, model_urls  # noqa: E402
 from models.model import BaseNet  # noqa: E402
 from models.model_md import MultiDatasetNet  # noqa: E402
+import eval_md  # noqa: E402
 import train_md  # noqa: E402
 
 ok = True
@@ -543,7 +555,139 @@ for kw, why in ((dict(distill=True), 'without the reconstruction decoder'),
         refused_k = True
     check(refused_k, 'distillation %s is refused' % why)
 
-print('\n=== 10. tools/train_md.py end to end (synthetic data, CPU) ===')
+print('\n=== 10. base-network improvements (--fuse-sum, --refine, --deep-sup, augmentations) ===')
+SUM_WIDEN = 24 * 16 * 9 + 24 * 24 * 9 + 32 * 32 * 9 + 96 * 96 * 9 + 96 * 320 * 9   # 377,280 new first-conv weights
+REFINE = 16 * 16 * 9 + 40 * 16 * 9 + 16 * 16 * 9 + 3 * 32 + (16 * 9 + 1)        # 10,609 (3 BatchNorms: 96)
+REFINE_SUM = REFINE + 16 * 16 * 9                                                 # 12,913: skip conv reads 32 ch
+SIDE = (32 + 1) + (24 + 1)                                                        # 58: 1x1 heads on cat4, cat3
+BASE_PLUS = dict(fuse_sum=True, refine=True, deep_sup=True)
+SUM_IN = {'swa.conv2d1.0.weight': 16, 'swa.conv2d2.0.weight': 24, 'swa.conv2d3.0.weight': 32,
+          'swa.conv2d4.0.weight': 96, 'swa.DoubleConv5.double_conv.0.weight': 320}
+torch.manual_seed(7)
+m_off = quiet(MultiDatasetNet, DS, **ALL_ON)
+rng_off7 = torch.get_rng_state()
+torch.manual_seed(7)
+m_on = quiet(MultiDatasetNet, DS, **dict(ALL_ON, **BASE_PLUS))
+rng_on7 = torch.get_rng_state()
+check(torch.equal(rng_off7, rng_on7), 'improvements on or off: same random stream afterwards (same batches)')
+so, sn = m_off.state_dict(), m_on.state_dict()
+new_keys = [k for k in sn if k not in so]
+check(all(torch.equal(so[k], sn[k]) for k in so if k not in SUM_IN)
+      and all(sn[k].shape[1] == 2 * c and torch.equal(sn[k][:, :c], so[k]) and sn[k][:, c:].abs().sum().item() == 0
+              for k, c in SUM_IN.items())
+      and new_keys and all(k.startswith(('refine.', 'side_heads.')) for k in new_keys),
+      'improvements on or off: every other weight starts the same; the 5 widened first convs keep their weights '
+      'and start the new (date-1 + date-2) inputs at zero; the only new tensors are refine.* and side_heads.*')
+m_bp = MultiDatasetNet(DS, base=copy.deepcopy(base), **dict(ALL_ON, **BASE_PLUS))
+for mode in ('eval', 'train'):
+    worst = max(same_output(m_bp, base, d, mode) for d in DS)
+    check(worst <= 1e-5, "every part and improvement on, untrained, %s mode: BaseNet's change map for all 3 "
+          "datasets (max |difference| %.1e)" % (mode, worst))
+m_s = MultiDatasetNet(['LEVIR'], fuse_sum=True, base=copy.deepcopy(base))
+check(m_s.sum_widened == SUM_WIDEN == 377280 and count(m_s) == base_total + SUM_WIDEN,
+      '--fuse-sum: +{:,} decoder weights'.format(m_s.sum_widened))
+m_r = MultiDatasetNet(['LEVIR'], refine=True, base=copy.deepcopy(base))
+check(m_r.refine_parameter_count() == REFINE == 10609 and count(m_r) == base_total + REFINE
+      and not m_r.training_only_parameters(),
+      '--refine: +{:,} parameters, all used for the change map'.format(m_r.refine_parameter_count()))
+m_d = MultiDatasetNet(['LEVIR'], deep_sup=True, base=copy.deepcopy(base))
+check(m_d.side_head_parameter_count() == SIDE == 58 and count(m_d) == base_total + SIDE
+      and sum(q.numel() for q in m_d.training_only_parameters()) == SIDE,
+      '--deep-sup: +{} parameters, all training only'.format(m_d.side_head_parameter_count()))
+per_b = sum(m_bp.part_sizes().values())
+shared_b = sum(q.numel() for q in m_bp.shared_parameters())
+check(m_bp.part_sizes()['refine_bn'] == 96 and per_b == 74160 + 96
+      and count(m_bp) == count(md) + SUM_WIDEN + REFINE_SUM + (len(DS) - 1) * 96 + SIDE
+      and shared_b + len(DS) * per_b == count(m_bp),
+      "every part and improvement on, 3 datasets: the refinement stage's 3 BatchNorms are per dataset (96 each); "
+      "total {:,} = shared {:,} + 3 x {:,}".format(count(m_bp), shared_b, per_b))
+m_bp.eval()
+with torch.no_grad():
+    plain_b = m_bp(x1, x2, 'LEVIR')
+    mask_b, aux_b = m_bp(x1, x2, 'LEVIR', return_aux=True)
+check(torch.equal(plain_b, mask_b) and len(aux_b['side']) == 2 and aux_b['recon'] is None
+      and all(tuple(s.shape) == (2, 1, 64, 64) for s in aux_b['side']),
+      'same change map with or without the extra outputs; 2 deep-supervision maps at full size; no reconstruction')
+calls = []
+hooks = [h.register_forward_hook(lambda *_: calls.append(1)) for h in m_bp.side_heads]
+with torch.no_grad():
+    m_bp(x1, x2, 'LEVIR')
+for h in hooks:
+    h.remove()
+check(not calls, 'the change map alone does not run the deep-supervision heads (%d calls)' % len(calls))
+try:
+    md0(x1, x2, 'LEVIR', return_aux=True)
+    refused_a = False
+except RuntimeError:
+    refused_a = True
+check(refused_a, 'return_aux without --recon or --deep-sup is refused')
+
+mb = copy.deepcopy(m_bp)
+mb.train()
+mb.zero_grad(set_to_none=True)
+mask_t, _ = mb(x1, x2, 'WHU', return_aux=True)
+train_md.BCEDiceLoss(mask_t, target).backward()
+gw4 = mb.swa.conv2d4[0].weight.grad
+gw5 = mb.swa.DoubleConv5.double_conv[0].weight.grad
+check(has_grad(mb.refine.cls) and gw4 is not None and gw4[:, 96:].abs().sum().item() > 0
+      and gw5 is not None and gw5[:, 320:].abs().sum().item() > 0 and no_grad(mb.side_heads),
+      'change loss: the refinement output conv and the new (date-1 + date-2) weights get gradient (so both can '
+      'switch on); the deep-supervision heads take no part')
+mb.zero_grad(set_to_none=True)
+_, aux_t = mb(x1, x2, 'WHU', return_aux=True)
+train_md.side_loss(aux_t, target).backward()
+check(has_grad(mb.side_heads) and has_grad(mb.swa.cat4) and has_grad(mb.swa.cat3)
+      and has_grad(mb.backbone.features[17]) and no_grad(mb.swa.cat2, mb.swa.cls, mb.refine),
+      'deep-supervision loss: trains the heads, cat4, cat3 and the encoder; never cat2, the classifier or the '
+      'refinement stage')
+mb.zero_grad(set_to_none=True)
+
+
+def bp_step(model, opt, dataset):
+    model.train()
+    mask, aux = model(x1, x2, dataset, return_aux=True)
+    loss = train_md.BCEDiceLoss(mask, target) + 0.4 * train_md.side_loss(aux, target)
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    opt.step()
+
+
+opt = torch.optim.Adam(mb.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+bp_step(mb, opt, 'LEVIR')
+bp_step(mb, opt, 'SYSU')
+before = {k: v.clone() for k, v in mb.state_dict().items()}
+bp_step(mb, opt, 'WHU')
+after = mb.state_dict()
+moved = [k for k in before if ('.per_dataset.LEVIR.' in k or '.per_dataset.SYSU.' in k)
+         and not torch.equal(before[k], after[k])]
+check(not moved and not torch.equal(before['refine.cls.weight'], after['refine.cls.weight'])
+      and any(not torch.equal(before[k], after[k]) for k in after if '.per_dataset.WHU.' in k and k.startswith('refine.')),
+      'every part and improvement on: a WHU step changes no LEVIR/SYSU tensor (%d changed), trains the shared '
+      "refinement output conv and WHU's own refinement BatchNorms" % len(moved))
+mb.eval()
+with torch.no_grad():
+    worst = max(max_diff(mb(x1, x2, d), mb(x2, x1, d)) for d in DS)
+check(worst <= 1e-6, 'every improvement on, trained: same change map with the dates swapped (max |difference| %.1e)'
+      % worst)
+
+T = train_md.myTransforms
+img_a = np.random.RandomState(2).randint(0, 256, (8, 8, 6)).astype(np.uint8)
+lab_a = (np.random.RandomState(3).rand(8, 8) > 0.5).astype(np.uint8) * 255
+img_a[:, :, 0] = lab_a   # channel 0 carries the label, so alignment can be seen after rotating
+aligned, seen = True, set()
+random.seed(0)
+for _ in range(40):
+    im, lb = T.RandomRot90()(img_a, lab_a)
+    aligned = aligned and np.array_equal(im[:, :, 0], lb) and im.shape == img_a.shape and im.flags['C_CONTIGUOUS']
+    seen |= {k for k in range(4) if np.array_equal(lb, np.rot90(lab_a, k))}
+check(aligned and seen == {0, 1, 2, 3}, '--aug-rot90: image and label always rotate together; all 4 rotations occur')
+twin = np.concatenate([img_a[:, :, :3], img_a[:, :, :3]], axis=2)   # the same picture as both dates
+im, lb = T.RandomColorJitter(p=1.0)(twin, lab_a)
+check(np.array_equal(lb, lab_a) and im.shape == twin.shape and im.dtype == np.float32
+      and im.min() >= 0 and im.max() <= 255 and not np.allclose(im[:, :, :3], im[:, :, 3:]),
+      '--aug-color: label untouched, pixels stay in [0, 255], and the two dates get different jitter')
+
+print('\n=== 11. tools/train_md.py end to end (synthetic data, CPU) ===')
 tmp = tempfile.mkdtemp(prefix='check_md_')
 rng = np.random.RandomState(0)
 
@@ -703,6 +847,56 @@ try:
                 refused_kd = True
         check(refused_kd, '%s is refused' % why)
 
+    # Base-network improvements, end to end, then tools/eval_md.py on this run and on an older-style one.
+    check('Base-network improvements: off' in log1 and 'Side(tr)' not in log1,
+          'without the improvements: header says off; epoch lines as before')
+    bp_cmd = ['--datasets', 'LEVIR', '--fuse-sum', '--refine', '--deep-sup', '--aug-rot90', '--aug-color'] + common
+    logb = run(bp_cmd)
+    bdir = os.path.join(tmp, 'results_md_LEVIR_shared_sum-ref-ds0.4-rot-col_iter_8_lr_0.0005')
+    check('EXPERIMENT: LEVIR | shared | base+ sum-ref-ds0.4-rot-col' in logb
+          and 'Base-network improvements: ON' in logb and os.path.isdir(bdir)
+          and re.search(r'Side\(tr\) = \d+\.\d{4}', logb) is not None
+          and re.search(r'\[LEVIR\] Test :\t Kappa \(te\) = ', logb) is not None,
+          'every improvement on: header says so, run folder results_md_LEVIR_shared_sum-ref-ds0.4-rot-col_..., '
+          'epoch lines add Side(tr), test runs')
+    check('Total network parameters (excluding idr): %d' % (base_total + SUM_WIDEN + REFINE_SUM + SIDE) in logb
+          and 'Parameters the change map uses (training-only parts left out): {:,}'.format(
+              base_total + SUM_WIDEN + REFINE_SUM) in logb,
+          'every improvement on: {:,} parameters in training, {:,} used for the change map'.format(
+              base_total + SUM_WIDEN + REFINE_SUM + SIDE, base_total + SUM_WIDEN + REFINE_SUM))
+    log_br = run(bp_cmd + ['--resume'])
+    check('=> resumed from' in log_br, 'every improvement on: --resume reloads the run')
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            train_md.parse_args(['--datasets', 'LEVIR', '--aug-rot90'] + common + ['--inHeight', '32'])
+            refused_r = False
+        except SystemExit:
+            refused_r = True
+    check(refused_r, '--aug-rot90 with a non-square input is refused')
+
+    def eval_run(run_folder, extra):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            eval_md.main([run_folder, '--data_root', tmp, '--device', 'cpu', '--num_workers', '0',
+                          '--batch_size', '2'] + extra)
+        return buf.getvalue()
+
+    for run_folder, train_log, what in ((bdir, logb, 'the run with every improvement on'),
+                                        (rdir, log, 'an older-style run (two datasets, every part on)')):
+        ev = eval_run(run_folder, ['--tta'])
+        same = True
+        for d in re.findall(r'^\[(\w+)\] Test :', train_log, re.M):
+            want = re.search(r'\[%s\] Test :.*F1 \(te\) = (\d\.\d{4})' % d, train_log).group(1)
+            got = re.search(r'\[%s\] test\n  standard \(0\.5, no flips\)\s+F1 (\d\.\d{4})' % d, ev)
+            same = same and got is not None and got.group(1) == want
+        check(same and 'flips (0.5)' in ev and 'flips + val thresh.' in ev and 'Mean test F1' in ev
+              and os.path.isfile(os.path.join(run_folder, 'eval_md.txt')),
+              "eval_md.py on %s: its 'standard' F1 equals train_md.py's test F1 for every dataset; flips and a "
+              "val-chosen threshold are reported; eval_md.txt written" % what)
+    ev0 = eval_run(bdir, [])
+    check('Test-time flips: off' in ev0 and 'flips (0.5)' not in ev0 and 'flips + val' not in ev0
+          and 'val thresh. (' in ev0, 'eval_md.py without --tta: no flips lines, val threshold only')
+
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch
 
@@ -766,13 +960,14 @@ try:
           'stopped in epoch 0 with a file in the run folder the script did not write: only the '
           "script's own files are deleted, the folder and that file stay")
     print('\n  Start of a run (two datasets, every part on; one dataset, every part off; one dataset with '
-          '--recon; one with --recon and fusion at stage 2; one with --recon and --distill), and its epoch '
-          'and test lines:')
-    for line in (log + log1 + logr + logf + logk).splitlines():
+          '--recon; one with --recon and fusion at stage 2; one with --recon and --distill; one with every '
+          'base-network improvement), and its epoch and test lines:')
+    for line in (log + log1 + logr + logf + logk + logb).splitlines():
         if re.search(r'^=+$|EXPERIMENT|^Datasets|Per-dataset|part  |\[ON\]|\[off\]|Shared by|Adapter:|'
                      r'Reconstruction task|  decoder:|  loss:|  parameters:|Fusion:|  new input|'
                      r'  fusion change head|change map uses|Distillation:|  teacher map:|  CE:|  MSE:|'
-                     r'Parameters:|Total network|Training:|Schedule|Checkpoint selection|Recon\(tr\)|'
+                     r'Base-network|  decoder reads|  1/2-size|  deep supervision|  augmentation:|'
+                     r'Parameters:|Total network|Training:|Schedule|Checkpoint selection|Recon\(tr\)|Side\(tr\)|'
                      r'Test :|Test reconstruction|Test teacher|Mean test', line):
             print('  | ' + line.rstrip())
 finally:

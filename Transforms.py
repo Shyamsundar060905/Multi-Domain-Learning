@@ -138,6 +138,47 @@ class RandomExchange(object):
         return [image, label]
 
 
+class RandomRot90(object):
+    """
+    Rotate both dates and the label by the same random multiple of 90 degrees
+    (0, 90, 180 or 270, each with probability 1/4).  Square inputs only.
+    """
+
+    def __call__(self, image, label):
+        k = random.randint(0, 3)
+        if k:
+            image = np.ascontiguousarray(np.rot90(image, k, axes=(0, 1)))
+            label = np.ascontiguousarray(np.rot90(label, k, axes=(0, 1)))
+        return [image, label]
+
+
+class RandomColorJitter(object):
+    """
+    Brightness and contrast jitter drawn separately for each date (channels
+    0-2 and 3-5), so the two dates differ in appearance the way real image
+    pairs do.  Works on 0-255 pixel values, so it goes BEFORE Normalize.  The
+    label is not touched.  Each date is jittered with probability p:
+    contrast x U(1 - contrast, 1 + contrast) around that date's mean, then
+    + U(-brightness, brightness) x 255, clipped to [0, 255].
+    """
+
+    def __init__(self, brightness=0.2, contrast=0.2, p=0.8):
+        self.brightness = brightness
+        self.contrast = contrast
+        self.p = p
+
+    def __call__(self, image, label):
+        image = image.astype(np.float32)
+        for date in (slice(0, 3), slice(3, 6)):
+            if random.random() < self.p:
+                c = random.uniform(1.0 - self.contrast, 1.0 + self.contrast)
+                b = random.uniform(-self.brightness, self.brightness) * 255.0
+                part = image[:, :, date]
+                mean = part.mean()
+                image[:, :, date] = np.clip((part - mean) * c + mean + b, 0.0, 255.0)
+        return [image, label]
+
+
 class Normalize(object):
     """
     Given mean: (B, G, R) and std: (B, G, R),

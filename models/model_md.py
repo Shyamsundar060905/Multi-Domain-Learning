@@ -52,6 +52,28 @@ The losses are in tools/train_md.py.  Nothing flows from these parts into
 the change map, so it is computed exactly as without them, and none of them
 is needed at test time.
 
+Base-network improvements (each independent, each off by default):
+
+  fuse_sum   the decoder sees [|date-1 - date-2|, date-1 + date-2] at each of
+             the 5 levels instead of the difference alone (the sum says what
+             is there, the difference that it changed).  The first conv of
+             conv2d1..4 and DoubleConv5 gets the extra input channels, their
+             weights starting at zero, so the untrained change map is still
+             BaseNet's.  Both terms are symmetric, so swapping the dates still
+             gives the same output.
+  refine     a 1/2-size refinement stage: the 1/2-size difference map (which
+             BaseNet only average-pools down to 1/4) and the decoder's last
+             1/4-size feature (cat2's output, upsampled x2) -> conv-BN-ReLU
+             x 3 -> a 3x3 conv to one channel, ADDED to BaseNet's logit before
+             the sigmoid (upsampled x2 to full size; BaseNet's own logit is
+             upsampled x4 as before).  That last conv starts at zero, so the
+             untrained change map is still BaseNet's.  Its BatchNorms are per
+             dataset when domain_bn is on.  Used at test time.
+  deep_sup   deep supervision: a 1x1 conv on the outputs of cat4 (1/16) and
+             cat3 (1/8), upsampled to full size -> sigmoid, each trained on the
+             label (loss in tools/train_md.py).  Training only: nothing flows
+             from them into the change map.
+
 * With every switch off the network IS models.model.BaseNet: same modules,
   same parameter names, same outputs.
 * Every adapter's last 1x1 conv starts at zero, so with switches on the
@@ -91,6 +113,15 @@ FUSION_PRIOR = 0.02
 # Distillation pairs: (reconstruction stage, change-decoder block whose output is matched,
 # that output's channels).  Same sizes: 1/16, 1/8, 1/4.
 DISTILL_PAIRS = ((1, 'cat4', 32), (2, 'cat3', 24), (3, 'cat2', 24))
+# fuse_sum: the decoder block that first reads each level's difference map (same order as CHANNELS).
+SUM_BLOCKS = ('conv2d1', 'conv2d2', 'conv2d3', 'conv2d4', 'DoubleConv5')
+# refine: width of the 1/2-size refinement stage; channels of cat2's output (its 1/4-size input).
+REFINE_WIDTH = 16
+CAT2_CHANNELS = 24
+# deep_sup: side heads on the outputs of cat4 (32 ch, 1/16) and cat3 (24 ch, 1/8), and the prior
+# their outputs start at (as the fusion heads).
+SIDE_CHANNELS = (32, 24)
+SIDE_PRIOR = 0.02
 
 
 class ResidualAdapter(nn.Module):
@@ -182,6 +213,36 @@ class FusionHead(nn.Module):
         return torch.sigmoid(self.classifier(x))
 
 
+class Refine(nn.Module):
+    """1/2-size refinement stage (``refine``): returns a 1-channel logit at 1/2 size.
+
+    skip: the 1/2-size difference map -> 3x3 conv -> BN -> ReLU (REFINE_WIDTH ch);
+    fuse: [cat2's output upsampled x2, skip] -> (3x3 conv -> BN -> ReLU) x 2;
+    cls:  3x3 conv to 1 channel, weights and bias starting at zero (so it adds nothing at first).
+    """
+
+    def __init__(self, c1_channels, s2_channels=CAT2_CHANNELS, width=REFINE_WIDTH):
+        super(Refine, self).__init__()
+        self.skip = nn.Sequential(
+            nn.Conv2d(c1_channels, width, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True))
+        self.fuse = nn.Sequential(
+            nn.Conv2d(s2_channels + width, width, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(width, width, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True))
+        self.cls = nn.Conv2d(width, 1, kernel_size=3, padding=1)
+        nn.init.zeros_(self.cls.weight)
+        nn.init.zeros_(self.cls.bias)
+
+    def forward(self, c1, s2):
+        up = F.interpolate(s2, size=c1.shape[-2:], mode='bilinear')
+        return self.cls(self.fuse(torch.cat([up, self.skip(c1)], dim=1)))
+
+
 def _widen_first_conv(seq, old_in, extra):
     """Give the first conv of ``seq`` ``extra`` more input channels, their weights at zero."""
     old = seq[0]
@@ -258,7 +319,8 @@ class MultiDatasetNet(nn.Module):
 
     def __init__(self, datasets, domain_bn=False, enc_adapters=False, diff_adapters=False,
                  dec_adapters=False, adapter_reduction=16, adapter_dropout=0.1, base=None,
-                 recon=False, fusion_stages=(), fusion_heads=True, distill=False):
+                 recon=False, fusion_stages=(), fusion_heads=True, distill=False,
+                 fuse_sum=False, refine=False, deep_sup=False):
         super(MultiDatasetNet, self).__init__()
         datasets = list(datasets)
         if not datasets or len(set(datasets)) != len(datasets):
@@ -306,6 +368,14 @@ class MultiDatasetNet(nn.Module):
                 block = getattr(self.swa, name)
                 block.double_conv, made = _with_adapters(block.double_conv, datasets, r, p)
                 self.parts['dec_adapters'] += made
+        # fuse_sum: each level's first decoder conv also reads date-1 + date-2 (new weights at zero).
+        self.fuse_sum = bool(fuse_sum)
+        self.sum_widened = 0
+        if self.fuse_sum:
+            for name, ch in zip(SUM_BLOCKS, CHANNELS):
+                block = getattr(self.swa, name)
+                seq = block.double_conv if name == 'DoubleConv5' else block
+                self.sum_widened += _widen_first_conv(seq, ch, ch)
         self.recon = None
         self.recon_bn = []
         if recon:
@@ -341,6 +411,25 @@ class MultiDatasetNet(nn.Module):
             nn.init.constant_(self.teacher_head.bias, math.log(FUSION_PRIOR / (1.0 - FUSION_PRIOR)))
             self.distill_proj = nn.ModuleList([nn.Conv2d(ch, RECON_WIDTHS[k - 1], kernel_size=1)
                                                for k, _, ch in DISTILL_PAIRS])
+        # Refinement stage and deep-supervision heads: each made from the same random state, so
+        # they start the same whichever other parts are on.
+        self.refine = None
+        self.refine_bn = []
+        if refine:
+            torch.set_rng_state(rng)
+            self.refine = Refine(CHANNELS[0] * (2 if self.fuse_sum else 1))
+            if domain_bn:
+                self.refine_bn = _per_dataset_batchnorms(self.refine, datasets)
+                if len(self.refine_bn) != 3:
+                    raise RuntimeError('refinement stage: made %d per-dataset BatchNorms, expected 3'
+                                       % len(self.refine_bn))
+        self.side_heads = None
+        if deep_sup:
+            torch.set_rng_state(rng)
+            self.side_heads = nn.ModuleList([nn.Conv2d(ch, 1, kernel_size=1) for ch in SIDE_CHANNELS])
+            for head in self.side_heads:
+                nn.init.normal_(head.weight, std=0.01)
+                nn.init.constant_(head.bias, math.log(SIDE_PRIOR / (1.0 - SIDE_PRIOR)))
         torch.set_rng_state(rng)
 
         on = {'domain_bn': domain_bn, 'enc_adapters': enc_adapters,
@@ -351,7 +440,8 @@ class MultiDatasetNet(nn.Module):
                 raise RuntimeError('%s: made %d per-dataset modules, expected %d'
                                    % (part, len(mods), want))
         self.switches = on
-        self._per_dataset = [m for mods in self.parts.values() for m in mods] + self.recon_bn + self.fusion_bn
+        self._per_dataset = ([m for mods in self.parts.values() for m in mods] + self.recon_bn + self.fusion_bn
+                             + self.refine_bn)
 
     # ------------------------------------------------------------------
     def set_dataset(self, dataset):
@@ -408,11 +498,12 @@ class MultiDatasetNet(nn.Module):
         return (out, [f4, f3, s2]) if return_feats else out
 
     def forward(self, x1, x2, dataset, return_aux=False):
-        """Change probability map; with ``return_aux`` also
-        {'recon': (T1', T2'), 'heads': {stage: fusion-head probability map},
+        """Change probability map; with ``return_aux`` (needs recon or deep_sup) also
+        {'recon': (T1', T2') or None, 'heads': {stage: fusion-head probability map},
          'distill': None, or {'teacher_map': teacher change probability map,
                               'pairs': [(projected change-decoder feature,
-                                         reconstruction difference), ...]}}.
+                                         reconstruction difference), ...]},
+         'side': [] or the deep-supervision probability maps (cat4, cat3) at full size}.
 
         Without fusion the reconstruction decoder only reads each date's
         deepest features and is run only for ``return_aux``.  With fusion the
@@ -428,8 +519,10 @@ class MultiDatasetNet(nn.Module):
         c = [torch.abs(a - b) for a, b in zip(f1, f2)]
         if self.diff_adapters is not None:
             c = [ad(ci) for ad, ci in zip(self.diff_adapters, c)]
-        if return_aux and self.recon is None:
-            raise RuntimeError('return_aux=True needs a model built with recon=True')
+        if self.fuse_sum:
+            c = [torch.cat([ci, a + b], dim=1) for ci, a, b in zip(c, f1, f2)]
+        if return_aux and self.recon is None and self.side_heads is None:
+            raise RuntimeError('return_aux=True needs a model built with recon=True or deep_sup=True')
         recons, fused, heads = None, {}, OrderedDict()
         if self.recon is not None and (return_aux or self.fusion_stages):
             if return_aux:
@@ -444,10 +537,11 @@ class MultiDatasetNet(nn.Module):
             if return_aux and self.fusion_heads is not None:
                 heads = OrderedDict((k, self.fusion_heads[str(k)](fused[k])) for k in self.fusion_stages)
         kd = return_aux and self.teacher_head is not None
-        out = self.decode(c, fused, return_feats=kd)
-        mask, cd_feats = out if kd else (out, None)
-        mask = F.interpolate(mask, scale_factor=(4, 4), mode='bilinear')
-        mask = torch.sigmoid(mask)
+        logit, cd_feats = self.decode(c, fused, return_feats=True)   # cd_feats: outputs of cat4, cat3, cat2
+        logit = F.interpolate(logit, scale_factor=(4, 4), mode='bilinear')
+        if self.refine is not None:
+            logit = logit + F.interpolate(self.refine(c[0], cd_feats[2]), scale_factor=(2, 2), mode='bilinear')
+        mask = torch.sigmoid(logit)
         if not return_aux:
             return mask
         distill = None
@@ -456,7 +550,11 @@ class MultiDatasetNet(nn.Module):
                 'teacher_map': torch.sigmoid(self.teacher_head(torch.abs(s1[-1] - s2[-1]))),
                 'pairs': [(proj(feat), torch.abs(s1[k - 1] - s2[k - 1]))
                           for (k, _, _), proj, feat in zip(DISTILL_PAIRS, self.distill_proj, cd_feats)]}
-        return mask, {'recon': recons, 'heads': heads, 'distill': distill}
+        side = []
+        if self.side_heads is not None:
+            side = [torch.sigmoid(F.interpolate(head(feat), size=mask.shape[-2:], mode='bilinear'))
+                    for head, feat in zip(self.side_heads, cd_feats[:2])]
+        return mask, {'recon': recons, 'heads': heads, 'distill': distill, 'side': side}
 
     # ------------------------------------------------------------------
     def dataset_parameters(self, dataset):
@@ -475,8 +573,17 @@ class MultiDatasetNet(nn.Module):
             groups.append(('recon_bn', self.recon_bn))
         if self.fusion_heads is not None:
             groups.append(('fusion_bn', self.fusion_bn))
+        if self.refine is not None:
+            groups.append(('refine_bn', self.refine_bn))
         return OrderedDict((part, sum(q.numel() for m in mods for q in m.per_dataset[d].parameters()))
                            for part, mods in groups)
+
+    def refine_parameter_count(self):
+        """All refinement-stage parameters (every dataset's BatchNorm copies included)."""
+        return 0 if self.refine is None else sum(q.numel() for q in self.refine.parameters())
+
+    def side_head_parameter_count(self):
+        return 0 if self.side_heads is None else sum(q.numel() for q in self.side_heads.parameters())
 
     def recon_parameter_count(self):
         """All reconstruction-decoder parameters (every dataset's BatchNorm copies included)."""
@@ -495,13 +602,15 @@ class MultiDatasetNet(nn.Module):
         """Parameters the change map never uses (they only serve the training losses):
         the reconstruction stages after the last fusion stage, the two RGB output
         convs, the fusion heads and the distillation parts; without fusion, the whole
-        reconstruction decoder."""
-        if self.recon is None:
-            return []
-        k = max(self.fusion_stages) if self.fusion_stages else 0
-        mods = list(self.recon.ups)[k:] + list(self.recon.norms)[k:] + [self.recon.head_t1, self.recon.head_t2]
-        if self.fusion_heads is not None:
-            mods.append(self.fusion_heads)
-        if self.teacher_head is not None:
-            mods += [self.teacher_head, self.distill_proj]
+        reconstruction decoder; and the deep-supervision heads."""
+        mods = []
+        if self.recon is not None:
+            k = max(self.fusion_stages) if self.fusion_stages else 0
+            mods += list(self.recon.ups)[k:] + list(self.recon.norms)[k:] + [self.recon.head_t1, self.recon.head_t2]
+            if self.fusion_heads is not None:
+                mods.append(self.fusion_heads)
+            if self.teacher_head is not None:
+                mods += [self.teacher_head, self.distill_proj]
+        if self.side_heads is not None:
+            mods.append(self.side_heads)
         return [q for m in mods for q in m.parameters()]

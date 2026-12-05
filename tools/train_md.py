@@ -68,10 +68,23 @@ Distillation (--distill, needs --recon; instead of fusion)
   * Teacher(tr), CE(tr) and MSE(tr) in the epoch lines are those three
     losses; F1 teacher(val) / the Test teacher line score the teacher map.
 
+Base-network improvements (each off by default; models/model_md.py)
+  * --fuse-sum: the decoder reads [|d1 - d2|, d1 + d2] at every level.
+  * --refine: a 1/2-size refinement stage added to the change logit.
+  * --deep-sup: side heads on cat4 / cat3 trained with --deep-sup-weight
+    (default 0.4) x BCE + Dice, averaged over the 2 heads; training only.
+    Side(tr) in the epoch lines is that loss.
+  * --aug-rot90: random 0/90/180/270 degree rotation (square inputs).
+  * --aug-color: brightness / contrast jitter drawn separately per date.
+  Use the SAME choice of these for every row you compare (single-dataset,
+  shared, adapters), so a gain is not mistaken for an adapter effect.
+  Test-time flips and a val-chosen threshold are in tools/eval_md.py.
+
 Run folder
   * Named after the datasets, the per-dataset parts, the reconstruction weight,
-    the fusion stages, --max_steps and --lr; a --seed other than 2333 adds
-    _seed<N>, so repeats with different seeds do not collide.
+    the fusion stages, the base-network improvements, --max_steps and --lr; a
+    --seed other than 2333 adds _seed<N>, so repeats with different seeds do
+    not collide.
   * A new run refuses to start if its folder exists (add --resume to continue
     it).  A new run that stops before its first checkpoint (saved after
     epoch 1) -- an error such as a full GPU, or Ctrl+C -- removes its folder
@@ -186,6 +199,11 @@ def batch_psnr(recons, pre, post):
     return 10.0 * math.log10(1.0 / max(raw, 1e-10))
 
 
+def side_loss(aux, target):
+    """--deep-sup: BCE + Dice of each side head's map against the label, averaged over the heads."""
+    return torch.stack([BCEDiceLoss(s, target) for s in aux['side']]).mean()
+
+
 def distill_losses(aux, output, target):
     """The three --distill losses: (teacher, CE, MSE).
 
@@ -239,6 +257,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
     rec_losses = {d: [] for d in args.datasets}
     head_losses = {d: [] for d in args.datasets}
     kd_losses = {d: [] for d in args.datasets}
+    side_losses = {d: [] for d in args.datasets}
     lr = None
     for r in range(rounds_per_epoch):
         cur = epoch * rounds_per_epoch + r
@@ -247,11 +266,16 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
         for d in args.datasets:
             img, target = cycles[d].next()
             pre, post, target = to_device(img, target, device)
-            if args.recon:
+            if args.recon or args.deep_sup:
                 output, aux = model(pre, post, d, return_aux=True)
-                cd_loss = BCEDiceLoss(output, target)
+                cd_loss = loss = BCEDiceLoss(output, target)
+                if aux['side']:
+                    s_loss = side_loss(aux, target)
+                    loss = loss + args.deep_sup_weight * s_loss
+                    side_losses[d].append(s_loss.item())
+            if args.recon:
                 rec_loss = recon_mse(aux['recon'], pre, post)
-                loss = cd_loss + args.recon_weight * rec_loss
+                loss = loss + args.recon_weight * rec_loss
                 rec_losses[d].append(rec_loss.item())
                 if aux['heads']:
                     # Fusion heads: the main output's loss, averaged over stages (as on the branch).
@@ -262,7 +286,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
                     teacher, ce, mse = distill_losses(aux, output, target)
                     loss = loss + args.teacher_weight * teacher + args.ce_weight * ce + args.distill_weight * mse
                     kd_losses[d].append((teacher.item(), ce.item(), mse.item()))
-            else:
+            if not (args.recon or args.deep_sup):
                 output = model(pre, post, d)
                 cd_loss = loss = BCEDiceLoss(output, target)
             optimizer.zero_grad(set_to_none=True)
@@ -285,7 +309,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
         return tuple(sum(x[i] for x in v) / len(v) for i in range(3)) if v else None
 
     stats = {d: (mean(losses[d]), meters[d].get_scores(), mean(rec_losses[d]), mean(head_losses[d]),
-                 mean3(kd_losses[d]))
+                 mean3(kd_losses[d]), mean(side_losses[d]))
              for d in args.datasets}
     return stats, lr
 
@@ -312,8 +336,26 @@ def distill_tag(args):
         '' if args.teacher_weight == 1.0 else '-t%g' % args.teacher_weight)
 
 
+def base_tag(args):
+    """'sum-ref-ds0.4-rot-col' style tag of the base-network improvements that are on ('' if none)."""
+    tags = []
+    if args.fuse_sum:
+        tags.append('sum')
+    if args.refine:
+        tags.append('ref')
+    if args.deep_sup:
+        tags.append('ds%g' % args.deep_sup_weight)
+    if args.aug_rot90:
+        tags.append('rot')
+    if args.aug_color:
+        tags.append('col')
+    return '-'.join(tags)
+
+
 def run_label(args):
     label = '%s | %s' % ('-'.join(args.datasets), parts_tag(args))
+    if base_tag(args):
+        label += ' | base+ %s' % base_tag(args)
     if args.recon:
         label += ' | recon %g' % args.recon_weight
     if args.fusion_stages:
@@ -336,6 +378,8 @@ def run_dir(args):
         tag += '_' + fusion_tag(args)
     if args.distill:
         tag += '_' + distill_tag(args)
+    if base_tag(args):
+        tag += '_' + base_tag(args)
     if args.seed != DEFAULT_SEED:
         tag += '_seed%d' % args.seed
     return '%s_%s_%s_iter_%d_lr_%s' % (args.savedir, '-'.join(args.datasets), tag,
@@ -433,16 +477,39 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
             lines.append('Distillation: off')
     else:
         lines.append('Reconstruction task: off')
+    improvements = []
+    if args.fuse_sum:
+        improvements.append('decoder reads [|d1 - d2|, d1 + d2] at every level (+{:,} first-conv weights, '
+                            'starting at zero)'.format(model.sum_widened))
+    if args.refine:
+        improvements.append('1/2-size refinement stage added to the change logit (+{:,} parameters, last conv '
+                            'starting at zero; BatchNorms {})'.format(
+                                model.refine_parameter_count(), 'per dataset' if args.domain_bn else 'shared'))
+    if args.deep_sup:
+        improvements.append('deep supervision on cat4 / cat3: loss + %g x BCE + Dice, mean over 2 heads '
+                            '(+%d parameters, training only)' % (args.deep_sup_weight,
+                                                                 model.side_head_parameter_count()))
+    if args.aug_rot90:
+        improvements.append('augmentation: random 0/90/180/270 degree rotation')
+    if args.aug_color:
+        improvements.append('augmentation: brightness / contrast jitter, separately per date')
+    if improvements:
+        lines.append('Base-network improvements: ON')
+        lines += ['  ' + s for s in improvements]
+    else:
+        lines.append('Base-network improvements: off')
     lines += [
         'Parameters: total {:,} = shared {:,} + {} x {:,} per dataset'.format(
             total_params, shared_params, len(args.datasets), per_dataset),
         'Per-dataset parameters: {:,} ({})'.format(
             per_dataset, ', '.join('{} {:,}'.format(k, v) for k, v in sizes.items())),
         'Total network parameters (excluding idr): ' + str(total_params)]
-    if args.recon:
+    if args.recon or args.deep_sup:
         lines.append('Parameters the change map uses (training-only parts left out): {:,}'.format(
             total_params - sum(q.numel() for q in model.training_only_parameters())))
     loss = 'BCE + Dice'
+    if args.deep_sup:
+        loss += ' + %g x deep-supervision BCE + Dice' % args.deep_sup_weight
     if args.recon:
         loss += ' + %g x reconstruction MSE' % args.recon_weight
     if args.fusion_stages and args.fusion_head_weight > 0:
@@ -500,7 +567,22 @@ def parse_args(argv=None):
                    help='with --distill: weight of the feature MSE (default 1)')
     p.add_argument('--teacher-weight', type=float, default=None,
                    help='with --distill: weight of the teacher map\'s BCE + Dice on the label (default 1)')
+    p.add_argument('--fuse-sum', action='store_true',
+                   help='base network: the decoder reads [|d1 - d2|, d1 + d2] at every level')
+    p.add_argument('--refine', action='store_true',
+                   help='base network: 1/2-size refinement stage added to the change logit')
+    p.add_argument('--deep-sup', action='store_true',
+                   help='base network: deep-supervision heads on cat4 / cat3 (training only)')
+    p.add_argument('--deep-sup-weight', type=float, default=0.4,
+                   help='with --deep-sup: weight of the side heads\' BCE + Dice (default 0.4)')
+    p.add_argument('--aug-rot90', action='store_true', help='augmentation: random 90-degree rotations')
+    p.add_argument('--aug-color', action='store_true',
+                   help='augmentation: brightness / contrast jitter, separately per date')
     args = p.parse_args(argv)
+    if args.deep_sup and not args.deep_sup_weight > 0:
+        p.error('--deep-sup-weight must be > 0')
+    if args.aug_rot90 and args.inWidth != args.inHeight:
+        p.error('--aug-rot90 needs a square input (--inWidth == --inHeight)')
     if len(set(args.datasets)) != len(args.datasets):
         p.error('--datasets lists a dataset twice')
     if args.recon and not args.recon_weight > 0:
@@ -549,7 +631,8 @@ def main(argv=None):
                             dec_adapters=args.dec_adapters, adapter_reduction=args.adapter_reduction,
                             adapter_dropout=args.adapter_dropout, recon=args.recon,
                             fusion_stages=args.fusion_stages, fusion_heads=args.fusion_head_weight > 0,
-                            distill=args.distill)
+                            distill=args.distill, fuse_sum=args.fuse_sum, refine=args.refine,
+                            deep_sup=args.deep_sup)
 
     savedir = run_dir(args)
     if os.path.isdir(savedir) and not args.resume:
@@ -572,14 +655,15 @@ def main(argv=None):
     header = describe(args, model, total_params, shared_params, per_dataset, sizes)
     print('\n'.join(header))
 
-    train_tf = myTransforms.Compose([
-        myTransforms.Normalize(mean=MEAN, std=STD),
-        myTransforms.Scale(args.inWidth, args.inHeight),
-        myTransforms.RandomCropResize(int(7. / 224. * args.inWidth)),
-        myTransforms.RandomFlip(),
-        myTransforms.RandomExchange(),
-        myTransforms.ToTensor()
-    ])
+    train_tf = myTransforms.Compose(
+        ([myTransforms.RandomColorJitter()] if args.aug_color else [])   # on 0-255 pixels, so before Normalize
+        + [myTransforms.Normalize(mean=MEAN, std=STD),
+           myTransforms.Scale(args.inWidth, args.inHeight),
+           myTransforms.RandomCropResize(int(7. / 224. * args.inWidth)),
+           myTransforms.RandomFlip()]
+        + ([myTransforms.RandomRot90()] if args.aug_rot90 else [])
+        + [myTransforms.RandomExchange(),
+           myTransforms.ToTensor()])
     eval_tf = myTransforms.Compose([
         myTransforms.Normalize(mean=MEAN, std=STD),
         myTransforms.Scale(args.inWidth, args.inHeight),
@@ -632,6 +716,12 @@ def main(argv=None):
     if args.distill:
         config['distill'] = {'ce_weight': args.ce_weight, 'distill_weight': args.distill_weight,
                              'teacher_weight': args.teacher_weight}
+    # Base-network improvements: only the ones that are on, so earlier runs still resume.
+    for key, on, value in (('fuse_sum', args.fuse_sum, True), ('refine', args.refine, True),
+                           ('deep_sup_weight', args.deep_sup, args.deep_sup_weight),
+                           ('aug_rot90', args.aug_rot90, True), ('aug_color', args.aug_color, True)):
+        if on:
+            config[key] = value
     ckpt_path = os.path.join(savedir, 'checkpoint.pth.tar')
     best_path = os.path.join(savedir, 'best_model.pth')
     start_epoch, best_mean, best_epoch = 0, 0.0, -1
@@ -716,6 +806,7 @@ def main(argv=None):
                       % (d, stats[d][0], val[d][0], stats[d][1]['F1'], val[d][1]['F1'],
                          ('\t Recon(tr) = %.4f\t PSNR(val) = %.2f dB' % (stats[d][2], val[d][2])
                           if args.recon else '')
+                         + ('\t Side(tr) = %.4f' % stats[d][5] if stats[d][5] is not None else '')
                          + ('\t Head(tr) = %.4f' % stats[d][3] if stats[d][3] is not None else '')
                          + ('\t Teacher(tr) = %.4f\t CE(tr) = %.4f\t MSE(tr) = %.4f\t F1 teacher(val) = %.4f'
                             % (stats[d][4] + (val[d][3]['F1'],)) if stats[d][4] is not None else '')))
