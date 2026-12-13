@@ -68,6 +68,30 @@ Distillation (--distill, needs --recon; instead of fusion)
   * Teacher(tr), CE(tr) and MSE(tr) in the epoch lines are those three
     losses; F1 teacher(val) / the Test teacher line score the teacher map.
 
+Adapter triplet loss (--triplet, needs --enc-adapters and 2+ datasets)
+  * Makes each dataset's adapter specific to its own dataset.  In a step on
+    dataset d, the features entering the deepest encoder adapter (1/32) go
+    through d's adapter, and what the adapter ADDS to them is averaged over the
+    image and scaled to a unit vector (models/model_md.py, adapter_embedding):
+      anchor    an image of d;
+      positive  another image of d from the same batch (either date);
+      negative  an image of another dataset, put through d's adapter as well.
+    Loss: mean over all such triplets of
+      max(0, dist(anchor, positive) - dist(anchor, negative) + margin),
+    dist = 1 - cosine similarity, --triplet-margin (default 0.3), added with
+    --triplet-weight (default 0.1).
+  * The negatives are the other datasets' features from their own latest steps
+    (the same or the previous round), so no extra images are loaded or encoded
+    and the batches stay the same as without --triplet.
+  * Only d's deepest encoder adapter is trained by it: the features are held
+    fixed, so it cannot push the datasets apart in the shared encoder, and the
+    negatives do not enter d's BatchNorm statistics.
+  * Starts at epoch 1: adapters begin at zero (they add nothing), so there is
+    nothing to compare before that.  No new parameters; not used at test time.
+  * Triplet(tr) in the epoch lines is that loss, followed by the share of
+    triplets still inside the margin.  0% means the loss has nothing left to
+    do.  tools/triplet_stats.py measures the same on any finished run.
+
 Base-network improvements (each off by default; models/model_md.py)
   * --fuse-sum: the decoder reads [|d1 - d2|, d1 + d2] at every level.
   * --refine: a 1/2-size refinement stage added to the change logit.
@@ -82,9 +106,9 @@ Base-network improvements (each off by default; models/model_md.py)
 
 Run folder
   * Named after the datasets, the per-dataset parts, the reconstruction weight,
-    the fusion stages, the base-network improvements, --max_steps and --lr; a
-    --seed other than 2333 adds _seed<N>, so repeats with different seeds do
-    not collide.
+    the fusion stages, the triplet loss, the base-network improvements,
+    --max_steps and --lr; a --seed other than 2333 adds _seed<N>, so repeats
+    with different seeds do not collide.
   * A new run refuses to start if its folder exists (add --resume to continue
     it).  A new run that stops before its first checkpoint (saved after
     epoch 1) -- an error such as a full GPU, or Ctrl+C -- removes its folder
@@ -112,6 +136,7 @@ from models.model_md import MultiDatasetNet  # noqa: E402
 DATASETS = ('LEVIR', 'WHU', 'SYSU')
 SPLITS = ('train', 'val', 'test')
 DEFAULT_SEED = 2333  # tools/train.py's seed
+DEFAULT_MARGIN = 0.3  # --triplet-margin, on 1 - cosine similarity (0 ... 2)
 # Same as tools/train.py (OpenCV reads BGR; ToTensor flips the channel order).
 MEAN = [0.406, 0.456, 0.485, 0.406, 0.456, 0.485]
 STD = [0.225, 0.224, 0.229, 0.225, 0.224, 0.229]
@@ -223,6 +248,36 @@ def distill_losses(aux, output, target):
     return teacher, ce, mse
 
 
+def triplet_terms(own, tile, foreign, margin):
+    """(loss, share of triplets inside the margin) over every (anchor, positive, negative).
+
+    own:     N unit vectors of this dataset's images (anchors and positives);
+    tile:    N tile numbers; a positive is always another tile, never the anchor's other date;
+    foreign: M unit vectors of other datasets' images (negatives).
+    """
+    d_pos = 1 - own @ own.t()                                     # N x N
+    d_neg = 1 - own @ foreign.t()                                 # N x M
+    other_tile = tile[:, None] != tile[None, :]
+    gap = F.relu(d_pos[:, :, None] - d_neg[:, None, :] + margin)[other_tile]   # (anchor, positive) pairs x M
+    return gap.mean(), (gap.detach() > 0).float().mean().item()
+
+
+def triplet_loss(model, adapter_in, dataset, bank, margin):
+    """--triplet for one step on ``dataset``: (loss, share inside the margin), or None while
+    ``bank`` ({dataset: features from its latest step}) has no other dataset yet.
+
+    Everything goes through ``dataset``'s own adapter, the other datasets' features included.
+    """
+    others = [x for d, x in bank.items() if d != dataset]
+    if not others:
+        return None
+    n = adapter_in[0].shape[0]
+    tile = torch.arange(n, device=adapter_in[0].device).repeat(2)   # date 1 and date 2 of the same tiles
+    own = model.adapter_embedding(torch.cat(adapter_in), dataset)
+    foreign = model.adapter_embedding(torch.cat(others), dataset)
+    return triplet_terms(own, tile, foreign, margin)
+
+
 @torch.no_grad()
 def evaluate(model, loader, dataset, device, recon=False):
     """Change loss, change scores, (with recon) the mean PSNR over batches, and (with
@@ -258,6 +313,9 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
     head_losses = {d: [] for d in args.datasets}
     kd_losses = {d: [] for d in args.datasets}
     side_losses = {d: [] for d in args.datasets}
+    tri_losses = {d: [] for d in args.datasets}   # (loss, share of triplets inside the margin)
+    bank = {}   # --triplet: each dataset's latest features entering the deepest encoder adapter
+    use_aux = args.recon or args.deep_sup or args.triplet
     lr = None
     for r in range(rounds_per_epoch):
         cur = epoch * rounds_per_epoch + r
@@ -266,7 +324,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
         for d in args.datasets:
             img, target = cycles[d].next()
             pre, post, target = to_device(img, target, device)
-            if args.recon or args.deep_sup:
+            if use_aux:
                 output, aux = model(pre, post, d, return_aux=True)
                 cd_loss = loss = BCEDiceLoss(output, target)
                 if aux['side']:
@@ -286,7 +344,13 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
                     teacher, ce, mse = distill_losses(aux, output, target)
                     loss = loss + args.teacher_weight * teacher + args.ce_weight * ce + args.distill_weight * mse
                     kd_losses[d].append((teacher.item(), ce.item(), mse.item()))
-            if not (args.recon or args.deep_sup):
+            if args.triplet and epoch > 0:   # in epoch 0 the adapters are still leaving zero
+                tri = triplet_loss(model, aux['adapter_in'], d, bank, args.triplet_margin)
+                if tri is not None:
+                    loss = loss + args.triplet_weight * tri[0]
+                    tri_losses[d].append((tri[0].item(), tri[1]))
+                bank[d] = torch.cat(aux['adapter_in']).detach()
+            if not use_aux:
                 output = model(pre, post, d)
                 cd_loss = loss = BCEDiceLoss(output, target)
             optimizer.zero_grad(set_to_none=True)
@@ -305,11 +369,11 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
     def mean(v):
         return sum(v) / len(v) if v else None
 
-    def mean3(v):  # (teacher, CE, MSE) means
-        return tuple(sum(x[i] for x in v) / len(v) for i in range(3)) if v else None
+    def means(v):  # column means of a list of tuples: (teacher, CE, MSE), (triplet loss, share)
+        return tuple(sum(col) / len(v) for col in zip(*v)) if v else None
 
     stats = {d: (mean(losses[d]), meters[d].get_scores(), mean(rec_losses[d]), mean(head_losses[d]),
-                 mean3(kd_losses[d]), mean(side_losses[d]))
+                 means(kd_losses[d]), mean(side_losses[d]), means(tri_losses[d]))
              for d in args.datasets}
     return stats, lr
 
@@ -334,6 +398,14 @@ def distill_tag(args):
         return ''
     return 'kd-ce%g-mse%g' % (args.ce_weight, args.distill_weight) + (
         '' if args.teacher_weight == 1.0 else '-t%g' % args.teacher_weight)
+
+
+def triplet_tag(args):
+    """'tri0.1' (default margin), 'tri0.1m0.5', ... ; '' without --triplet."""
+    if not args.triplet:
+        return ''
+    return 'tri%g' % args.triplet_weight + (
+        '' if args.triplet_margin == DEFAULT_MARGIN else 'm%g' % args.triplet_margin)
 
 
 def base_tag(args):
@@ -365,6 +437,8 @@ def run_label(args):
     if args.distill:
         label += ' | distill CE %g, MSE %g (teacher %g)' % (args.ce_weight, args.distill_weight,
                                                            args.teacher_weight)
+    if args.triplet:
+        label += ' | adapter triplet %g (margin %g)' % (args.triplet_weight, args.triplet_margin)
     if args.seed != DEFAULT_SEED:
         label += ' | seed %d' % args.seed
     return label
@@ -378,6 +452,8 @@ def run_dir(args):
         tag += '_' + fusion_tag(args)
     if args.distill:
         tag += '_' + distill_tag(args)
+    if args.triplet:
+        tag += '_' + triplet_tag(args)
     if base_tag(args):
         tag += '_' + base_tag(args)
     if args.seed != DEFAULT_SEED:
@@ -477,6 +553,15 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
             lines.append('Distillation: off')
     else:
         lines.append('Reconstruction task: off')
+    if args.triplet:
+        lines += [
+            "Adapter triplet loss: ON  (from epoch 1; training only, no new parameters)",
+            "  on what a dataset's deepest encoder adapter (320 ch, 1/32) adds: its own images close together, "
+            "other datasets' images put through the same adapter far away",
+            '  loss: + %g x mean max(0, dist(anchor, positive) - dist(anchor, negative) + %g), dist = 1 - cosine '
+            'similarity; trains that adapter only' % (args.triplet_weight, args.triplet_margin)]
+    else:
+        lines.append('Adapter triplet loss: off')
     improvements = []
     if args.fuse_sum:
         improvements.append('decoder reads [|d1 - d2|, d1 + d2] at every level (+{:,} first-conv weights, '
@@ -517,6 +602,8 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
     if args.distill:
         loss += ' + %g x teacher BCE + Dice + %g x CE(teacher) + %g x feature MSE' % (
             args.teacher_weight, args.ce_weight, args.distill_weight)
+    if args.triplet:
+        loss += ' + %g x adapter triplet' % args.triplet_weight
     lines += [
         'Training: %dx%d input, batch %d per dataset, Adam lr %g (%s), loss %s, seed %d'
         % (args.inWidth, args.inHeight, args.batch_size, args.lr, args.lr_mode, loss, args.seed),
@@ -567,6 +654,13 @@ def parse_args(argv=None):
                    help='with --distill: weight of the feature MSE (default 1)')
     p.add_argument('--teacher-weight', type=float, default=None,
                    help='with --distill: weight of the teacher map\'s BCE + Dice on the label (default 1)')
+    p.add_argument('--triplet', action='store_true',
+                   help="with --enc-adapters and 2+ datasets: triplet loss that makes each dataset's deepest "
+                        "encoder adapter specific to its own dataset; training only")
+    p.add_argument('--triplet-weight', type=float, default=0.1,
+                   help='with --triplet: weight of the triplet loss (default 0.1)')
+    p.add_argument('--triplet-margin', type=float, default=DEFAULT_MARGIN,
+                   help='with --triplet: margin, on 1 - cosine similarity (default %g)' % DEFAULT_MARGIN)
     p.add_argument('--fuse-sum', action='store_true',
                    help='base network: the decoder reads [|d1 - d2|, d1 + d2] at every level')
     p.add_argument('--refine', action='store_true',
@@ -585,6 +679,15 @@ def parse_args(argv=None):
         p.error('--aug-rot90 needs a square input (--inWidth == --inHeight)')
     if len(set(args.datasets)) != len(args.datasets):
         p.error('--datasets lists a dataset twice')
+    if args.triplet:
+        if not args.enc_adapters:
+            p.error('--triplet needs --enc-adapters (it trains the deepest encoder adapter)')
+        if len(args.datasets) < 2:
+            p.error('--triplet needs at least 2 datasets (the negatives come from the others)')
+        if args.batch_size < 2:
+            p.error('--triplet needs --batch_size >= 2 (a positive is another tile of the batch)')
+        if not args.triplet_weight > 0 or not args.triplet_margin > 0:
+            p.error('--triplet-weight and --triplet-margin must be > 0')
     if args.recon and not args.recon_weight > 0:
         p.error('--recon-weight must be > 0')
     args.fusion_stages = sorted(set(args.fusion_stages))
@@ -716,6 +819,8 @@ def main(argv=None):
     if args.distill:
         config['distill'] = {'ce_weight': args.ce_weight, 'distill_weight': args.distill_weight,
                              'teacher_weight': args.teacher_weight}
+    if args.triplet:
+        config['triplet'] = {'weight': args.triplet_weight, 'margin': args.triplet_margin}
     # Base-network improvements: only the ones that are on, so earlier runs still resume.
     for key, on, value in (('fuse_sum', args.fuse_sum, True), ('refine', args.refine, True),
                            ('deep_sup_weight', args.deep_sup, args.deep_sup_weight),
@@ -809,7 +914,9 @@ def main(argv=None):
                          + ('\t Side(tr) = %.4f' % stats[d][5] if stats[d][5] is not None else '')
                          + ('\t Head(tr) = %.4f' % stats[d][3] if stats[d][3] is not None else '')
                          + ('\t Teacher(tr) = %.4f\t CE(tr) = %.4f\t MSE(tr) = %.4f\t F1 teacher(val) = %.4f'
-                            % (stats[d][4] + (val[d][3]['F1'],)) if stats[d][4] is not None else '')))
+                            % (stats[d][4] + (val[d][3]['F1'],)) if stats[d][4] is not None else '')
+                         + ('\t Triplet(tr) = %.4f (%.1f%% inside margin)' % (stats[d][6][0], 100 * stats[d][6][1])
+                            if stats[d][6] is not None else '')))
             if device.type == 'cuda':
                 torch.cuda.empty_cache()
     except BaseException:  # any error, including running out of GPU memory, and Ctrl+C

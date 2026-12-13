@@ -74,6 +74,14 @@ Base-network improvements (each independent, each off by default):
              label (loss in tools/train_md.py).  Training only: nothing flows
              from them into the change map.
 
+Support for the adapter triplet loss (--triplet in tools/train_md.py): it adds
+no module and no parameter.  ``adapter_embedding`` gives the unit vector that
+loss compares: what one dataset's deepest encoder adapter would ADD to a set
+of features (its own dataset's or another's), averaged over the image.  The
+features are held fixed and no BatchNorm statistic is updated, so only that
+one adapter can be trained by it.  ``return_aux`` hands out the features that
+went into that adapter (``adapter_in``).
+
 * With every switch off the network IS models.model.BaseNet: same modules,
   same parameter names, same outputs.
 * Every adapter's last 1x1 conv starts at zero, so with switches on the
@@ -143,6 +151,17 @@ class ResidualAdapter(nn.Module):
 
     def forward(self, x):
         return x + self.dropout(self.up(self.act(self.bn(self.down(x)))))
+
+    def correction(self, x):
+        """What the adapter adds to ``x`` at test time: forward(x) - x in eval mode.
+
+        Uses the running BatchNorm statistics and no dropout whatever mode the model is in,
+        so it neither updates the statistics nor draws random numbers: another dataset's
+        features can be passed through without leaving a trace in this adapter.
+        """
+        h = F.batch_norm(self.down(x), self.bn.running_mean, self.bn.running_var, self.bn.weight, self.bn.bias,
+                         training=False, eps=self.bn.eps)
+        return self.up(F.relu(h))
 
 
 class ReconstructionDecoder(nn.Module):
@@ -450,8 +469,12 @@ class MultiDatasetNet(nn.Module):
         for m in self._per_dataset:
             m.active = dataset
 
-    def encode(self, x):
-        """MobileNetV2.forward, with the encoder adapters applied at the 5 outputs."""
+    def encode(self, x, adapter_in=None):
+        """MobileNetV2.forward, with the encoder adapters applied at the 5 outputs.
+
+        ``adapter_in``: a list that gets the features entering the deepest encoder adapter
+        (nothing is added without encoder adapters).
+        """
         feats = []
         for idx, layer in enumerate(self.backbone.features):
             if idx > TAPS[-1]:
@@ -459,9 +482,20 @@ class MultiDatasetNet(nn.Module):
             x = layer(x)
             if idx in TAPS:
                 if self.enc_adapters is not None:
+                    if adapter_in is not None and idx == TAPS[-1]:
+                        adapter_in.append(x)
                     x = self.enc_adapters[TAPS.index(idx)](x)
                 feats.append(x)
         return feats
+
+    def adapter_embedding(self, x, dataset):
+        """Unit vectors (N x 320) for the triplet loss: what ``dataset``'s deepest encoder adapter
+        would add to the features ``x`` (as collected by encode's ``adapter_in``), averaged over
+        each image.  ``x`` is detached: gradients reach that one adapter and nothing else."""
+        if self.enc_adapters is None:
+            raise RuntimeError('adapter_embedding needs a model built with enc_adapters=True')
+        added = self.enc_adapters[-1].per_dataset[dataset].correction(x.detach())
+        return F.normalize(added.mean(dim=(2, 3)), dim=1, eps=1e-6)
 
     def decode(self, c, fused=None, return_feats=False):
         """NeighborFeatureAggregation.forward, starting from the difference maps.
@@ -498,12 +532,13 @@ class MultiDatasetNet(nn.Module):
         return (out, [f4, f3, s2]) if return_feats else out
 
     def forward(self, x1, x2, dataset, return_aux=False):
-        """Change probability map; with ``return_aux`` (needs recon or deep_sup) also
+        """Change probability map; with ``return_aux`` (needs recon, deep_sup or enc_adapters) also
         {'recon': (T1', T2') or None, 'heads': {stage: fusion-head probability map},
          'distill': None, or {'teacher_map': teacher change probability map,
                               'pairs': [(projected change-decoder feature,
                                          reconstruction difference), ...]},
-         'side': [] or the deep-supervision probability maps (cat4, cat3) at full size}.
+         'side': [] or the deep-supervision probability maps (cat4, cat3) at full size,
+         'adapter_in': None or (date 1, date 2) features entering the deepest encoder adapter}.
 
         Without fusion the reconstruction decoder only reads each date's
         deepest features and is run only for ``return_aux``.  With fusion the
@@ -514,15 +549,17 @@ class MultiDatasetNet(nn.Module):
         does not change dropout.)
         """
         self.set_dataset(dataset)
-        f1 = self.encode(x1)
-        f2 = self.encode(x2)
+        adapter_in = []
+        f1 = self.encode(x1, adapter_in)
+        f2 = self.encode(x2, adapter_in)
         c = [torch.abs(a - b) for a, b in zip(f1, f2)]
         if self.diff_adapters is not None:
             c = [ad(ci) for ad, ci in zip(self.diff_adapters, c)]
         if self.fuse_sum:
             c = [torch.cat([ci, a + b], dim=1) for ci, a, b in zip(c, f1, f2)]
-        if return_aux and self.recon is None and self.side_heads is None:
-            raise RuntimeError('return_aux=True needs a model built with recon=True or deep_sup=True')
+        if return_aux and self.recon is None and self.side_heads is None and self.enc_adapters is None:
+            raise RuntimeError('return_aux=True needs a model built with recon=True, deep_sup=True or '
+                               'enc_adapters=True')
         recons, fused, heads = None, {}, OrderedDict()
         if self.recon is not None and (return_aux or self.fusion_stages):
             if return_aux:
@@ -554,7 +591,8 @@ class MultiDatasetNet(nn.Module):
         if self.side_heads is not None:
             side = [torch.sigmoid(F.interpolate(head(feat), size=mask.shape[-2:], mode='bilinear'))
                     for head, feat in zip(self.side_heads, cd_feats[:2])]
-        return mask, {'recon': recons, 'heads': heads, 'distill': distill, 'side': side}
+        return mask, {'recon': recons, 'heads': heads, 'distill': distill, 'side': side,
+                      'adapter_in': tuple(adapter_in) if adapter_in else None}
 
     # ------------------------------------------------------------------
     def dataset_parameters(self, dataset):

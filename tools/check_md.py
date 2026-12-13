@@ -43,7 +43,13 @@ about a minute:
    parts, per-dataset isolation, date-swap symmetry; the rotation keeps
    image and label aligned and the colour jitter treats the dates separately
    and never touches the label.
-11. tools/train_md.py end to end on tiny synthetic data: two datasets with
+11. Adapter triplet loss (--triplet): the change map is unchanged, the
+   compared vector is what the adapter adds at test time, the loss equals a
+   plain loop over all triplets, it trains the step's own deepest encoder
+   adapter and nothing else, leaves BatchNorm statistics and the random
+   stream alone, waits until another dataset has been seen, and goes down
+   when trained.
+12. tools/train_md.py end to end on tiny synthetic data: two datasets with
    every part on, a refused re-run, --resume, one dataset with every part
    off, one dataset with --recon, one with --recon and fusion at stage 2,
    one with --recon and --distill, and one with every base-network
@@ -54,6 +60,7 @@ about a minute:
    file the script did not write is never deleted.  tools/eval_md.py
    rebuilds a finished run and its 'standard' score equals train_md.py's
    test F1 (old and new runs), with test-time flips and a val threshold.
+   A run with --triplet, and tools/triplet_stats.py on it and on an older run.
 """
 import contextlib
 import copy
@@ -82,6 +89,7 @@ from models.model import BaseNet  # noqa: E402
 from models.model_md import MultiDatasetNet  # noqa: E402
 import eval_md  # noqa: E402
 import train_md  # noqa: E402
+import triplet_stats  # noqa: E402
 
 ok = True
 
@@ -687,7 +695,82 @@ check(np.array_equal(lb, lab_a) and im.shape == twin.shape and im.dtype == np.fl
       and im.min() >= 0 and im.max() <= 255 and not np.allclose(im[:, :, :3], im[:, :, 3:]),
       '--aug-color: label untouched, pixels stay in [0, 255], and the two dates get different jitter')
 
-print('\n=== 11. tools/train_md.py end to end (synthetic data, CPU) ===')
+print('\n=== 11. adapter triplet loss (--triplet) ===')
+tm = copy.deepcopy(md)
+opt = torch.optim.Adam(tm.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+for d in DS:
+    one_step(tm, opt, d, True)   # one step each, so every adapter has left zero
+tm.eval()
+bank = {}
+with torch.no_grad():
+    for d in DS:
+        plain_t = tm(x1, x2, d)
+        mask_t, aux_t = tm(x1, x2, d, return_aux=True)
+        bank[d] = torch.cat(aux_t['adapter_in'])
+        check(torch.equal(plain_t, mask_t) and [tuple(f.shape) for f in aux_t['adapter_in']] == [(2, 320, 2, 2)] * 2
+              and aux_t['recon'] is None and not aux_t['side'],
+              '%s: same change map with or without the extra outputs; they hold the features entering the '
+              'deepest encoder adapter, for both dates' % d)
+    levir = tm.enc_adapters[-1].per_dataset['LEVIR']
+    added = levir(bank['LEVIR']) - bank['LEVIR']
+    diff_c = max_diff(added, levir.correction(bank['LEVIR']))
+check(diff_c <= 1e-5 and added.abs().max().item() > 0,
+      'the compared vector is what the adapter adds in eval mode (max |difference| %.1e)' % diff_c)
+
+torch.manual_seed(8)
+own_v = torch.nn.functional.normalize(torch.randn(6, 5), dim=1)
+for_v = torch.nn.functional.normalize(torch.randn(4, 5), dim=1)
+tile_v = torch.tensor([0, 1, 2, 0, 1, 2])
+loop = [max(0.0, (1 - own_v[i] @ own_v[j]).item() - (1 - own_v[i] @ for_v[k]).item() + 0.3)
+        for i in range(6) for j in range(6) for k in range(4) if tile_v[i] != tile_v[j]]
+l_v, in_v = train_md.triplet_terms(own_v, tile_v, for_v, 0.3)
+check(len(loop) == 6 * 4 * 4 and abs(l_v.item() - sum(loop) / len(loop)) <= 1e-5
+      and abs(in_v - sum(g > 0 for g in loop) / len(loop)) <= 1e-5,
+      'the loss equals a plain loop over all (anchor, positive, negative); the same tile is never a positive')
+same_dir = torch.tensor([[1., 0.], [1., 0.]])
+two_tiles = torch.tensor([0, 1])
+l_far, in_far = train_md.triplet_terms(same_dir, two_tiles, torch.tensor([[0., 1.]]), 0.3)
+l_near, in_near = train_md.triplet_terms(same_dir, two_tiles, torch.tensor([[1., 0.]]), 0.3)
+check(l_far.item() == 0 and in_far == 0 and abs(l_near.item() - 0.3) <= 1e-6 and in_near == 1,
+      'other dataset clearly apart: loss 0; not apart at all: loss = the margin')
+
+tm.train()
+tm.zero_grad(set_to_none=True)
+_, aux_g = tm(x1, x2, 'LEVIR', return_aux=True)   # features still attached to the encoder
+before = {k: v.clone() for k, v in tm.state_dict().items()}
+rng_t = torch.get_rng_state()
+# Margin 3 is more than any distance, so every triplet counts and the gradient cannot be zero by chance.
+loss_g, inside_g = train_md.triplet_loss(tm, aux_g['adapter_in'], 'LEVIR', bank, 3.0)
+check(torch.equal(rng_t, torch.get_rng_state())
+      and all(torch.equal(before[k], v) for k, v in tm.state_dict().items()),
+      "computing the loss in training mode updates no BatchNorm statistic (other datasets' features leave no "
+      'trace) and draws no random number')
+loss_g.backward()
+reached = [n for n, q in tm.named_parameters() if q.grad is not None]
+check(inside_g == 1 and has_grad(tm.enc_adapters[-1].per_dataset['LEVIR'])
+      and all(n.startswith('enc_adapters.4.per_dataset.LEVIR.') for n in reached),
+      "a LEVIR step's triplet loss trains LEVIR's deepest encoder adapter only: not the shared encoder, not WHU's "
+      "or SYSU's adapters (%d tensors reached)" % len(reached))
+check(train_md.triplet_loss(tm, aux_g['adapter_in'], 'LEVIR', {'LEVIR': bank['LEVIR']}, 0.3) is None,
+      "no triplet loss until another dataset's features are stored")
+
+torch.manual_seed(9)
+shift = torch.zeros(1, 320, 1, 1)
+shift[:, ::2] = 0.5
+own_f = tuple(torch.randn(8, 320, 2, 2) + shift for _ in range(2))
+bank_f = {'WHU': torch.randn(16, 320, 2, 2) - shift}
+opt = torch.optim.Adam(tm.enc_adapters[-1].per_dataset['LEVIR'].parameters(), 1e-2)
+curve = []
+for _ in range(60):
+    l_f, _ = train_md.triplet_loss(tm, own_f, 'LEVIR', bank_f, 0.3)
+    opt.zero_grad(set_to_none=True)
+    l_f.backward()
+    opt.step()
+    curve.append(l_f.item())
+check(curve[0] > 0 and curve[-1] < 0.5 * curve[0],
+      'training on it separates two datasets in the adapter: loss %.3f -> %.3f in 60 steps' % (curve[0], curve[-1]))
+
+print('\n=== 12. tools/train_md.py end to end (synthetic data, CPU) ===')
 tmp = tempfile.mkdtemp(prefix='check_md_')
 rng = np.random.RandomState(0)
 
@@ -896,6 +979,55 @@ try:
     ev0 = eval_run(bdir, [])
     check('Test-time flips: off' in ev0 and 'flips (0.5)' not in ev0 and 'flips + val' not in ev0
           and 'val thresh. (' in ev0, 'eval_md.py without --tta: no flips lines, val threshold only')
+
+    # Adapter triplet loss, end to end, then tools/triplet_stats.py on this run and on one without it.
+    check('Adapter triplet loss: off' in log and 'Triplet(tr)' not in log,
+          'without --triplet: header says off; epoch lines as before')
+    logt = run(two + ['--triplet'])
+    tdir = os.path.join(tmp, 'results_md_LEVIR-WHU_bn-enc-diff-dec_tri0.1_iter_8_lr_0.0005')
+    check('EXPERIMENT: LEVIR-WHU | bn-enc-diff-dec | adapter triplet 0.1 (margin 0.3)' in logt
+          and 'Adapter triplet loss: ON' in logt and os.path.isdir(tdir)
+          and len(re.findall(r'Triplet\(tr\) = \d+\.\d{4} \(\d+\.\d% inside margin\)', logt)) == 2
+          and '[WHU] Test :' in logt,
+          'with --triplet: header says so, run folder ..._tri0.1_..., both epoch lines add Triplet(tr), test runs')
+    tot_re = r'Total network parameters \(excluding idr\): (\d+)'
+    check(re.search(tot_re, logt).group(1) == re.search(tot_re, log).group(1),
+          'with --triplet: no new parameters')
+    check('=> resumed from' in run(two + ['--triplet', '--resume']), 'with --triplet: --resume reloads the run')
+    check('[WHU] test' in eval_run(tdir, []), 'eval_md.py works on a run trained with --triplet')
+
+    def stats_run(run_folder):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            triplet_stats.main([run_folder, '--data_root', tmp, '--device', 'cpu', '--num_workers', '0',
+                                '--batch_size', '2'])
+        return buf.getvalue()
+
+    for run_folder, want in ((tdir, 'yes (weight 0.1, margin 0.3)'), (rdir, 'no')):
+        st = stats_run(run_folder)
+        check('Trained with --triplet: %s' % want in st
+              and all(re.search(r'\[%s adapter\] own - own -?\d\.\d{3}   own - %s -?\d\.\d{3}   loss \d\.\d{4}   '
+                                r'inside margin \d+\.\d%%' % pair, st) for pair in (('LEVIR', 'WHU'), ('WHU', 'LEVIR'))),
+              'triplet_stats.py, trained with --triplet %s: a line per adapter' % want)
+    try:
+        stats_run(bdir)
+        refused_st = False
+    except SystemExit:
+        refused_st = True
+    check(refused_st, 'triplet_stats.py refuses a run without adapters to compare')
+    a_tri = train_md.parse_args(two + ['--triplet', '--triplet-weight', '0.05', '--triplet-margin', '0.5'])
+    check('_tri0.05m0.5_' in train_md.run_dir(a_tri), 'other triplet weights and margins go into the run folder name')
+    for bad, why in ((['--datasets', 'LEVIR', 'WHU', '--triplet'], '--triplet without --enc-adapters'),
+                     (['--datasets', 'LEVIR', '--enc-adapters', '--triplet'], '--triplet with one dataset'),
+                     (['--datasets', 'LEVIR', 'WHU', '--enc-adapters', '--triplet', '--triplet-margin', '0'],
+                      '--triplet-margin 0')):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                train_md.parse_args(bad + common)
+                refused_t = False
+            except SystemExit:
+                refused_t = True
+        check(refused_t, '%s is refused' % why)
 
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch
