@@ -49,7 +49,12 @@ about a minute:
    adapter and nothing else, leaves BatchNorm statistics and the random
    stream alone, waits until another dataset has been seen, and goes down
    when trained.
-12. tools/train_md.py end to end on tiny synthetic data: two datasets with
+12. Fusion attention (--fusion-attention): starts exactly as the plain
+   concatenation, every other weight and the random stream are unchanged,
+   parameter counts, the weights depend on the change features and the
+   difference, all stages get gradient, date-swap symmetry, per-dataset
+   isolation, and attention without fusion is refused.
+13. tools/train_md.py end to end on tiny synthetic data: two datasets with
    every part on, a refused re-run, --resume, one dataset with every part
    off, one dataset with --recon, one with --recon and fusion at stage 2,
    one with --recon and --distill, and one with every base-network
@@ -61,6 +66,7 @@ about a minute:
    rebuilds a finished run and its 'standard' score equals train_md.py's
    test F1 (old and new runs), with test-time flips and a val threshold.
    A run with --triplet, and tools/triplet_stats.py on it and on an older run.
+   A run with --fusion-attention, rebuilt by tools/eval_md.py.
 """
 import contextlib
 import copy
@@ -770,7 +776,83 @@ for _ in range(60):
 check(curve[0] > 0 and curve[-1] < 0.5 * curve[0],
       'training on it separates two datasets in the adapter: loss %.3f -> %.3f in 60 steps' % (curve[0], curve[-1]))
 
-print('\n=== 12. tools/train_md.py end to end (synthetic data, CPU) ===')
+print('\n=== 12. fusion attention (--fusion-attention) ===')
+# Channel part: (change + 2 x recon) x hidden + hidden, hidden x recon + recon; spatial part 4 x 49 + 1.
+ATT = {1: (192 + 512) * 16 + 16 + 16 * 256 + 256 + 197,   # 15,829
+       2: (64 + 256) * 8 + 8 + 8 * 128 + 128 + 197,       # 3,917
+       3: (72 + 128) * 8 + 8 + 8 * 64 + 64 + 197}         # 2,381
+FUS123 = dict(recon=True, fusion_stages=(1, 2, 3))
+torch.manual_seed(10)
+mp = MultiDatasetNet(['LEVIR'], base=copy.deepcopy(base), **FUS123)
+rng_p = torch.get_rng_state()
+torch.manual_seed(10)
+ma = MultiDatasetNet(['LEVIR'], base=copy.deepcopy(base), fusion_attention=True, **FUS123)
+check(torch.equal(rng_p, torch.get_rng_state()), 'attention on or off: same random stream afterwards (same batches)')
+sp, sa_ = mp.state_dict(), ma.state_dict()
+check(all(torch.equal(sp[k], sa_[k]) for k in sp)
+      and all(k.startswith('fusion_attention.') for k in sa_ if k not in sp),
+      'attention on or off: every other weight starts the same; the only new tensors are fusion_attention.*')
+check([count(ma.fusion_attention[str(k)]) for k in (1, 2, 3)] == [ATT[1], ATT[2], ATT[3]]
+      and ma.fusion_attention_parameter_count() == sum(ATT.values()) == 22127
+      and count(ma) == count(mp) + 22127
+      and len(ma.training_only_parameters()) == len(mp.training_only_parameters()),
+      'stages 1 / 2 / 3: +{:,} / {:,} / {:,} parameters, all used for the change map'.format(ATT[1], ATT[2], ATT[3]))
+
+# The fused inputs start with zero weights, so train the plain model a little first: then the fusion matters.
+opt = torch.optim.Adam(mp.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+for _ in range(3):
+    rec_step(mp, opt, 'LEVIR')
+left = ma.load_state_dict(mp.state_dict(), strict=False)
+mp.eval()
+ma.eval()
+with torch.no_grad():
+    d = max_diff(mp(x1, x2, 'LEVIR'), ma(x1, x2, 'LEVIR'))
+check(d <= 1e-6 and not left.unexpected_keys, 'untrained attention on a trained fusion model: same change map as the '
+      'plain concatenation (max |difference| %.1e)' % d)
+
+ma.train()
+opt = torch.optim.Adam(ma.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+opt.zero_grad(set_to_none=True)
+train_md.BCEDiceLoss(ma(x1, x2, 'LEVIR'), target).backward()
+check(all(has_grad(ma.fusion_attention[str(k)].channel[2]) and has_grad(ma.fusion_attention[str(k)].spatial)
+          for k in (1, 2, 3)), 'the change loss trains the channel and the spatial weights of all three stages')
+for _ in range(3):
+    rec_step(ma, opt, 'LEVIR')
+ma.eval()
+att2 = ma.fusion_attention['2']
+p_a, d_a = torch.randn(2, 64, 8, 8), torch.randn(2, 128, 8, 8)
+with torch.no_grad():
+    (c_0, s_0), (c_1, s_1), (c_2, s_2) = [att2.weights(p, q) for p, q in
+                                          ((p_a, d_a), (p_a + 1, d_a), (p_a, 2 * d_a + 1))]
+    sw = max_diff(ma(x1, x2, 'LEVIR'), ma(x2, x1, 'LEVIR'))
+check(tuple(c_0.shape) == (2, 128, 1, 1) and tuple(s_0.shape) == (2, 1, 8, 8)
+      and all(w.min().item() > 0 and w.max().item() < 2 for w in (c_0, s_0))
+      and all(max_diff(a, b) > 0 for a, b in ((c_0, c_1), (s_0, s_1), (c_0, c_2), (s_0, s_2))),
+      'after training: one weight per channel and one per pixel, between 0 and 2, that change with the change '
+      "features and with the reconstruction difference")
+check(sw <= 1e-6, 'with attention, trained: same change map with the dates swapped (max |difference| %.1e)' % sw)
+
+m3a = MultiDatasetNet(DS, base=copy.deepcopy(base), fusion_attention=True, **dict(ALL_ON, **FUS123))
+opt = torch.optim.Adam(m3a.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+rec_step(m3a, opt, 'LEVIR')
+rec_step(m3a, opt, 'SYSU')
+before = {k: v.clone() for k, v in m3a.state_dict().items()}
+rec_step(m3a, opt, 'WHU')
+after = m3a.state_dict()
+moved = [k for k in before if ('.per_dataset.LEVIR.' in k or '.per_dataset.SYSU.' in k)
+         and not torch.equal(before[k], after[k])]
+check(not moved and any(not torch.equal(before[k], after[k]) for k in after if k.startswith('fusion_attention.'))
+      and m3a.part_sizes() == m123.part_sizes(),
+      'every part on: a WHU step changes no LEVIR/SYSU tensor (%d changed) and trains the shared attention'
+      % len(moved))
+try:
+    MultiDatasetNet(['LEVIR'], recon=True, fusion_attention=True, base=copy.deepcopy(base))
+    refused_at = False
+except ValueError:
+    refused_at = True
+check(refused_at, 'attention without a fusion stage is refused')
+
+print('\n=== 13. tools/train_md.py end to end (synthetic data, CPU) ===')
 tmp = tempfile.mkdtemp(prefix='check_md_')
 rng = np.random.RandomState(0)
 
@@ -1028,6 +1110,30 @@ try:
             except SystemExit:
                 refused_t = True
         check(refused_t, '%s is refused' % why)
+
+    # Fusion attention, end to end.
+    check('  fusion attention: off (plain concatenation)' in logf, 'without --fusion-attention: header says off')
+    att_cmd = fus + ['--fusion-attention']
+    loga = run(att_cmd)
+    adir = os.path.join(tmp, 'results_md_LEVIR_shared_rec0.5_fus2-att_iter_8_lr_0.0005')
+    check('EXPERIMENT: LEVIR | shared | recon 0.5 | fusion stage 2 (head weight 1) with attention' in loga
+          and '  fusion attention: ON' in loga and os.path.isdir(adir)
+          and 'Total network parameters (excluding idr): %d' % (count(mf) + ATT[2]) in loga
+          and 'Parameters the change map uses (training-only parts left out): {:,}'.format(n_change + ATT[2]) in loga,
+          'with --fusion-attention: header says so, run folder ..._fus2-att_..., {:,} more parameters, all used for '
+          'the change map'.format(ATT[2]))
+    check('=> resumed from' in run(att_cmd + ['--resume']), 'with --fusion-attention: --resume reloads the run')
+    want = re.search(r'\[LEVIR\] Test :.*F1 \(te\) = (\d\.\d{4})', loga).group(1)
+    got = re.search(r'standard \(0\.5, no flips\)\s+F1 (\d\.\d{4})', eval_run(adir, []))
+    check(got is not None and got.group(1) == want,
+          "eval_md.py on a run with --fusion-attention: its 'standard' F1 equals train_md.py's test F1")
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            train_md.parse_args(['--datasets', 'LEVIR', '--recon', '--fusion-attention'] + common)
+            refused_fa = False
+        except SystemExit:
+            refused_fa = True
+    check(refused_fa, '--fusion-attention without --fusion-stages is refused')
 
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch

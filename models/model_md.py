@@ -39,6 +39,13 @@ reconstruction stage k, D_k = |stage-k features of date 1 - of date 2| is
     full size, then a 1x1 conv; the branch's AuxDecoder) for an extra loss.
 With fusion the change map depends on reconstruction stages 1..max(k), so
 those are needed at test time too.
+``fusion_attention`` (needs fusion_stages) weights D_k before it is
+concatenated: one weight per channel and one per pixel, both computed from
+the change decoder's features and D_k together (FusionAttention), so the
+change decoder decides which parts of the reconstruction side to listen to.
+Every weight starts at exactly 1, so it starts as the plain concatenation.
+Shared by all datasets; used at test time.  The fusion heads still read the
+unweighted D_k.
 
 Optional distillation, ``distill`` (needs recon; instead of fusion): the
 change decoder learns from the reconstruction side, during training only.
@@ -232,6 +239,42 @@ class FusionHead(nn.Module):
         return torch.sigmoid(self.classifier(x))
 
 
+class FusionAttention(nn.Module):
+    """Weights one reconstruction difference D_k before it joins the change decoder.
+
+    channel: [mean of the change features, mean of D_k, max of D_k] over the image -> 1x1 conv
+             -> ReLU -> 1x1 conv: one weight per channel of D_k (which channels matter);
+    spatial: [mean, max over channels of the change features and of D_k] -> 7x7 conv: one
+             weight per pixel (where to trust D_k).
+    Both end in 2 x sigmoid, so weights lie in (0, 2); the last convs start at zero, so every
+    weight starts at exactly 1 and the module starts by returning D_k unchanged.
+    """
+
+    def __init__(self, change_channels, recon_channels, reduction=16):
+        super(FusionAttention, self).__init__()
+        hidden = max(recon_channels // reduction, 8)
+        self.channel = nn.Sequential(
+            nn.Conv2d(change_channels + 2 * recon_channels, hidden, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, recon_channels, kernel_size=1))
+        self.spatial = nn.Conv2d(4, 1, kernel_size=7, padding=3)
+        for last in (self.channel[2], self.spatial):
+            nn.init.zeros_(last.weight)
+            nn.init.zeros_(last.bias)
+
+    def weights(self, change, diff):
+        """(N x C x 1 x 1 channel weights, N x 1 x H x W spatial weights) for ``diff``."""
+        pooled = torch.cat([F.adaptive_avg_pool2d(change, 1), F.adaptive_avg_pool2d(diff, 1),
+                            F.adaptive_max_pool2d(diff, 1)], dim=1)
+        maps = torch.cat([change.mean(dim=1, keepdim=True), change.max(dim=1, keepdim=True)[0],
+                          diff.mean(dim=1, keepdim=True), diff.max(dim=1, keepdim=True)[0]], dim=1)
+        return 2 * torch.sigmoid(self.channel(pooled)), 2 * torch.sigmoid(self.spatial(maps))
+
+    def forward(self, change, diff):
+        by_channel, by_pixel = self.weights(change, diff)
+        return diff * by_channel * by_pixel
+
+
 class Refine(nn.Module):
     """1/2-size refinement stage (``refine``): returns a 1-channel logit at 1/2 size.
 
@@ -339,7 +382,7 @@ class MultiDatasetNet(nn.Module):
     def __init__(self, datasets, domain_bn=False, enc_adapters=False, diff_adapters=False,
                  dec_adapters=False, adapter_reduction=16, adapter_dropout=0.1, base=None,
                  recon=False, fusion_stages=(), fusion_heads=True, distill=False,
-                 fuse_sum=False, refine=False, deep_sup=False):
+                 fuse_sum=False, refine=False, deep_sup=False, fusion_attention=False):
         super(MultiDatasetNet, self).__init__()
         datasets = list(datasets)
         if not datasets or len(set(datasets)) != len(datasets):
@@ -353,6 +396,8 @@ class MultiDatasetNet(nn.Module):
             raise ValueError('distillation replaces fusion; use one or the other')
         if not set(fusion_stages) <= set(FUSION_TARGETS):
             raise ValueError('fusion stages must be among 1, 2, 3; got %s' % (fusion_stages,))
+        if fusion_attention and not fusion_stages:
+            raise ValueError('fusion attention needs at least one fusion stage')
         self.datasets = datasets
         if base is None:
             base = BaseNet(3, 1)
@@ -449,6 +494,12 @@ class MultiDatasetNet(nn.Module):
             for head in self.side_heads:
                 nn.init.normal_(head.weight, std=0.01)
                 nn.init.constant_(head.bias, math.log(SIDE_PRIOR / (1.0 - SIDE_PRIOR)))
+        # Attention on the fused reconstruction differences: one module per fusion stage, no BatchNorm.
+        self.fusion_attention = None
+        if fusion_attention:
+            torch.set_rng_state(rng)
+            self.fusion_attention = nn.ModuleDict(OrderedDict(
+                (str(k), FusionAttention(FUSION_TARGETS[k][1], RECON_WIDTHS[k - 1])) for k in fusion_stages))
         torch.set_rng_state(rng)
 
         on = {'domain_bn': domain_bn, 'enc_adapters': enc_adapters,
@@ -502,6 +553,7 @@ class MultiDatasetNet(nn.Module):
 
         ``fused``: {stage: D_k} from fusion, appended (last) to the input of
         cat4 / cat3 / cat2 for stage 1 / 2 / 3; empty or None = the original.
+        With fusion_attention each D_k is weighted first.
         ``return_feats``: also return the outputs of cat4, cat3 and cat2
         (for distillation).
         """
@@ -513,7 +565,10 @@ class MultiDatasetNet(nn.Module):
                 if fused[stage].shape[-2:] != parts[0].shape[-2:]:
                     raise ValueError('fusion stage %d is %s, its change-decoder block is %s'
                                      % (stage, tuple(fused[stage].shape[-2:]), tuple(parts[0].shape[-2:])))
-                parts = parts + [fused[stage]]
+                diff = fused[stage]
+                if self.fusion_attention is not None:
+                    diff = self.fusion_attention[str(stage)](torch.cat(parts, dim=1), diff)
+                parts = parts + [diff]
             return torch.cat(parts, dim=1)
 
         c1, c2, c3, c4, c5 = c
@@ -629,6 +684,9 @@ class MultiDatasetNet(nn.Module):
 
     def fusion_head_parameter_count(self):
         return 0 if self.fusion_heads is None else sum(q.numel() for q in self.fusion_heads.parameters())
+
+    def fusion_attention_parameter_count(self):
+        return 0 if self.fusion_attention is None else sum(q.numel() for q in self.fusion_attention.parameters())
 
     def distill_parameter_count(self):
         """Teacher head + the three projections (0 without distillation)."""

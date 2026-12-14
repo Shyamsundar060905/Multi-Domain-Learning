@@ -49,6 +49,11 @@ Fusion (--fusion-stages 1/2/3, needs --recon)
     --fusion-head-weight (default 1.0, 0 = no heads) x the main output's
     BCE + Dice, averaged over stages, as on the bottleneck-reconstruction
     branch.  Head(tr) in the epoch lines is that head loss.
+  * --fusion-attention: instead of concatenating that difference as it is,
+    weight it first, per channel and per pixel, with weights computed from the
+    change decoder's features and the difference together (models/model_md.py,
+    FusionAttention).  All weights start at 1, i.e. at the plain
+    concatenation.  Shared by all datasets and used at test time.
 
 Distillation (--distill, needs --recon; instead of fusion)
   * The change decoder learns from the reconstruction side; nothing teaches
@@ -385,11 +390,13 @@ def parts_tag(args):
 
 
 def fusion_tag(args):
-    """'fus2' (stage 2, head weight 1), 'fus123h0.5', ... ; '' without fusion."""
+    """'fus2' (stage 2, head weight 1), 'fus123h0.5', 'fus123-att' (with attention), ... ;
+    '' without fusion."""
     if not args.fusion_stages:
         return ''
     return 'fus' + ''.join(str(k) for k in args.fusion_stages) + (
-        '' if args.fusion_head_weight == 1.0 else 'h%g' % args.fusion_head_weight)
+        '' if args.fusion_head_weight == 1.0 else 'h%g' % args.fusion_head_weight) + (
+        '-att' if args.fusion_attention else '')
 
 
 def distill_tag(args):
@@ -434,6 +441,8 @@ def run_label(args):
         label += ' | fusion stage%s %s (head weight %g)' % (
             's' if len(args.fusion_stages) > 1 else '',
             ', '.join(str(k) for k in args.fusion_stages), args.fusion_head_weight)
+        if args.fusion_attention:
+            label += ' with attention'
     if args.distill:
         label += ' | distill CE %g, MSE %g (teacher %g)' % (args.ce_weight, args.distill_weight,
                                                            args.teacher_weight)
@@ -529,6 +538,12 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
                 + '; '.join(where[k] for k in args.fusion_stages),
                 '  new input weights in those blocks: {:,} (start at zero, so the untrained change map is '
                 'unchanged)'.format(sum(model.fusion_widened.values()))]
+            if args.fusion_attention:
+                lines.append('  fusion attention: ON  that difference is first weighted per channel and per pixel, '
+                             'from the change features and the difference together; parameters {:,} (shared, '
+                             'weights start at 1)'.format(model.fusion_attention_parameter_count()))
+            else:
+                lines.append('  fusion attention: off (plain concatenation)')
             if args.fusion_head_weight > 0:
                 lines.append('  fusion change head per stage (up-convs to full size -> 1x1 conv): loss + %g x '
                              'BCE + Dice, mean over stages; parameters {:,} (training only)'.format(
@@ -645,6 +660,9 @@ def parse_args(argv=None):
                    help='with --recon: reconstruction stages whose |date-1 - date-2| feeds the change decoder')
     p.add_argument('--fusion-head-weight', type=float, default=1.0,
                    help='weight of the fusion change heads\' loss (0 = no heads)')
+    p.add_argument('--fusion-attention', action='store_true',
+                   help='with --fusion-stages: weight the reconstruction difference per channel and per pixel '
+                        'before it is concatenated')
     p.add_argument('--distill', action='store_true',
                    help='with --recon, instead of fusion: the change decoder learns from the reconstruction '
                         'side (CE on the change map, MSE on 3 decoder features); training only')
@@ -693,6 +711,8 @@ def parse_args(argv=None):
     args.fusion_stages = sorted(set(args.fusion_stages))
     if args.fusion_stages and not args.recon:
         p.error('--fusion-stages needs --recon')
+    if args.fusion_attention and not args.fusion_stages:
+        p.error('--fusion-attention needs --fusion-stages')
     if args.fusion_head_weight < 0:
         p.error('--fusion-head-weight must be >= 0')
     kd_weights = (('ce_weight', '--ce-weight'), ('distill_weight', '--distill-weight'),
@@ -735,7 +755,7 @@ def main(argv=None):
                             adapter_dropout=args.adapter_dropout, recon=args.recon,
                             fusion_stages=args.fusion_stages, fusion_heads=args.fusion_head_weight > 0,
                             distill=args.distill, fuse_sum=args.fuse_sum, refine=args.refine,
-                            deep_sup=args.deep_sup)
+                            deep_sup=args.deep_sup, fusion_attention=args.fusion_attention)
 
     savedir = run_dir(args)
     if os.path.isdir(savedir) and not args.resume:
@@ -816,6 +836,8 @@ def main(argv=None):
     if args.fusion_stages:
         config['fusion_stages'] = list(args.fusion_stages)
         config['fusion_head_weight'] = args.fusion_head_weight
+        if args.fusion_attention:  # only then, so earlier fusion runs still resume
+            config['fusion_attention'] = True
     if args.distill:
         config['distill'] = {'ce_weight': args.ce_weight, 'distill_weight': args.distill_weight,
                              'teacher_weight': args.teacher_weight}
