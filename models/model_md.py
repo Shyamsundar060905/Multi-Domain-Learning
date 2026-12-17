@@ -46,6 +46,16 @@ change decoder decides which parts of the reconstruction side to listen to.
 Every weight starts at exactly 1, so it starts as the plain concatenation.
 Shared by all datasets; used at test time.  The fusion heads still read the
 unweighted D_k.
+``fusion_res_attention`` (needs fusion_stages; instead of fusion_attention):
+residual attention the other way round.  Per channel and per pixel weights
+in (0, 1), computed from the change decoder's features F and D_k together,
+stress parts of F: F_att = F + weights x F (ResidualFusionAttention).  The
+change-decoder block then reads [F, D_k, F_att] -- the original features,
+the reconstruction difference and the attended features -- with its weights
+for F_att starting at zero, so the untrained change map is the plain
+fusion's.  Those extra weights are added after every other part is made,
+so every other starting weight is the plain fusion's too.  Shared by all
+datasets; used at test time.
 
 Optional distillation, ``distill`` (needs recon; instead of fusion): the
 change decoder learns from the reconstruction side, during training only.
@@ -275,6 +285,40 @@ class FusionAttention(nn.Module):
         return diff * by_channel * by_pixel
 
 
+class ResidualFusionAttention(nn.Module):
+    """Residual attention from the reconstruction side onto the change decoder's features F.
+
+    channel: [mean of F, mean of D_k, max of D_k] over the image -> 1x1 conv -> ReLU -> 1x1 conv
+             -> sigmoid: one weight per channel of F (which change features to stress);
+    spatial: [mean, max over channels of F and of D_k] -> 7x7 conv -> sigmoid: one weight per
+             pixel (where to stress them).
+    Output F_att = F + (channel weight x pixel weight) x F: residual, so F is never lost, only
+    stressed (factors between 1 and 2).  The change-decoder block then reads [F, D_k, F_att];
+    its weights for F_att start at zero, so the untrained change map is the plain fusion's.
+    """
+
+    def __init__(self, change_channels, recon_channels, reduction=16):
+        super(ResidualFusionAttention, self).__init__()
+        hidden = max(change_channels // reduction, 8)
+        self.channel = nn.Sequential(
+            nn.Conv2d(change_channels + 2 * recon_channels, hidden, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, change_channels, kernel_size=1))
+        self.spatial = nn.Conv2d(4, 1, kernel_size=7, padding=3)
+
+    def weights(self, change, diff):
+        """(N x C x 1 x 1 channel weights, N x 1 x H x W spatial weights) for ``change``, in (0, 1)."""
+        pooled = torch.cat([F.adaptive_avg_pool2d(change, 1), F.adaptive_avg_pool2d(diff, 1),
+                            F.adaptive_max_pool2d(diff, 1)], dim=1)
+        maps = torch.cat([change.mean(dim=1, keepdim=True), change.max(dim=1, keepdim=True)[0],
+                          diff.mean(dim=1, keepdim=True), diff.max(dim=1, keepdim=True)[0]], dim=1)
+        return torch.sigmoid(self.channel(pooled)), torch.sigmoid(self.spatial(maps))
+
+    def forward(self, change, diff):
+        by_channel, by_pixel = self.weights(change, diff)
+        return change + change * by_channel * by_pixel
+
+
 class Refine(nn.Module):
     """1/2-size refinement stage (``refine``): returns a 1-channel logit at 1/2 size.
 
@@ -382,7 +426,8 @@ class MultiDatasetNet(nn.Module):
     def __init__(self, datasets, domain_bn=False, enc_adapters=False, diff_adapters=False,
                  dec_adapters=False, adapter_reduction=16, adapter_dropout=0.1, base=None,
                  recon=False, fusion_stages=(), fusion_heads=True, distill=False,
-                 fuse_sum=False, refine=False, deep_sup=False, fusion_attention=False):
+                 fuse_sum=False, refine=False, deep_sup=False, fusion_attention=False,
+                 fusion_res_attention=False):
         super(MultiDatasetNet, self).__init__()
         datasets = list(datasets)
         if not datasets or len(set(datasets)) != len(datasets):
@@ -398,6 +443,10 @@ class MultiDatasetNet(nn.Module):
             raise ValueError('fusion stages must be among 1, 2, 3; got %s' % (fusion_stages,))
         if fusion_attention and not fusion_stages:
             raise ValueError('fusion attention needs at least one fusion stage')
+        if fusion_res_attention and not fusion_stages:
+            raise ValueError('residual fusion attention needs at least one fusion stage')
+        if fusion_attention and fusion_res_attention:
+            raise ValueError('use either fusion attention or residual fusion attention, not both')
         self.datasets = datasets
         if base is None:
             base = BaseNet(3, 1)
@@ -500,6 +549,20 @@ class MultiDatasetNet(nn.Module):
             torch.set_rng_state(rng)
             self.fusion_attention = nn.ModuleDict(OrderedDict(
                 (str(k), FusionAttention(FUSION_TARGETS[k][1], RECON_WIDTHS[k - 1])) for k in fusion_stages))
+        # Residual attention: made last, from the saved random state, so every other part starts as in
+        # the plain fusion model.  Each fused block's first conv gets F_att's channels after D_k's,
+        # weights at zero (so the untrained change map is the plain fusion's).
+        self.fusion_res_attention = None
+        self.res_attention_widened = OrderedDict()   # stage -> extra change-decoder weights for F_att
+        if fusion_res_attention:
+            torch.set_rng_state(rng)
+            self.fusion_res_attention = nn.ModuleDict(OrderedDict(
+                (str(k), ResidualFusionAttention(FUSION_TARGETS[k][1], RECON_WIDTHS[k - 1]))
+                for k in fusion_stages))
+            for k in fusion_stages:
+                block, old_in = FUSION_TARGETS[k]
+                self.res_attention_widened[k] = _widen_first_conv(
+                    getattr(self.swa, block).double_conv, old_in + RECON_WIDTHS[k - 1], old_in)
         torch.set_rng_state(rng)
 
         on = {'domain_bn': domain_bn, 'enc_adapters': enc_adapters,
@@ -553,7 +616,8 @@ class MultiDatasetNet(nn.Module):
 
         ``fused``: {stage: D_k} from fusion, appended (last) to the input of
         cat4 / cat3 / cat2 for stage 1 / 2 / 3; empty or None = the original.
-        With fusion_attention each D_k is weighted first.
+        With fusion_attention each D_k is weighted first; with
+        fusion_res_attention the block reads [F, D_k, F + weights x F] (F: its own inputs).
         ``return_feats``: also return the outputs of cat4, cat3 and cat2
         (for distillation).
         """
@@ -568,7 +632,11 @@ class MultiDatasetNet(nn.Module):
                 diff = fused[stage]
                 if self.fusion_attention is not None:
                     diff = self.fusion_attention[str(stage)](torch.cat(parts, dim=1), diff)
-                parts = parts + [diff]
+                if self.fusion_res_attention is not None:   # [F, D_k, F_att]
+                    attended = self.fusion_res_attention[str(stage)](torch.cat(parts, dim=1), diff)
+                    parts = parts + [diff, attended]
+                else:
+                    parts = parts + [diff]
             return torch.cat(parts, dim=1)
 
         c1, c2, c3, c4, c5 = c
@@ -687,6 +755,13 @@ class MultiDatasetNet(nn.Module):
 
     def fusion_attention_parameter_count(self):
         return 0 if self.fusion_attention is None else sum(q.numel() for q in self.fusion_attention.parameters())
+
+    def res_attention_parameter_count(self):
+        """Residual-attention modules plus the change-decoder weights that read F_att."""
+        if self.fusion_res_attention is None:
+            return 0
+        return (sum(q.numel() for q in self.fusion_res_attention.parameters())
+                + sum(self.res_attention_widened.values()))
 
     def distill_parameter_count(self):
         """Teacher head + the three projections (0 without distillation)."""

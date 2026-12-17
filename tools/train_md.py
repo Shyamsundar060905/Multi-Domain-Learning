@@ -54,6 +54,13 @@ Fusion (--fusion-stages 1/2/3, needs --recon)
     change decoder's features and the difference together (models/model_md.py,
     FusionAttention).  All weights start at 1, i.e. at the plain
     concatenation.  Shared by all datasets and used at test time.
+  * --fusion-res-attention (instead of --fusion-attention): residual
+    attention the other way round.  Weights per channel and per pixel, from
+    the change decoder's features F and the difference D_k together, stress
+    parts of F: F_att = F + weights x F.  The block then reads
+    [F, D_k, F_att]; its weights for F_att start at zero, so it starts as the
+    plain fusion (models/model_md.py, ResidualFusionAttention).  Shared by
+    all datasets and used at test time.
 
 Distillation (--distill, needs --recon; instead of fusion)
   * The change decoder learns from the reconstruction side; nothing teaches
@@ -390,13 +397,13 @@ def parts_tag(args):
 
 
 def fusion_tag(args):
-    """'fus2' (stage 2, head weight 1), 'fus123h0.5', 'fus123-att' (with attention), ... ;
-    '' without fusion."""
+    """'fus2' (stage 2, head weight 1), 'fus123h0.5', 'fus123-att' (with attention),
+    'fus123-resatt' (with residual attention), ... ; '' without fusion."""
     if not args.fusion_stages:
         return ''
     return 'fus' + ''.join(str(k) for k in args.fusion_stages) + (
         '' if args.fusion_head_weight == 1.0 else 'h%g' % args.fusion_head_weight) + (
-        '-att' if args.fusion_attention else '')
+        '-att' if args.fusion_attention else '') + ('-resatt' if args.fusion_res_attention else '')
 
 
 def distill_tag(args):
@@ -443,6 +450,8 @@ def run_label(args):
             ', '.join(str(k) for k in args.fusion_stages), args.fusion_head_weight)
         if args.fusion_attention:
             label += ' with attention'
+        if args.fusion_res_attention:
+            label += ' with residual attention'
     if args.distill:
         label += ' | distill CE %g, MSE %g (teacher %g)' % (args.ce_weight, args.distill_weight,
                                                            args.teacher_weight)
@@ -542,6 +551,13 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
                 lines.append('  fusion attention: ON  that difference is first weighted per channel and per pixel, '
                              'from the change features and the difference together; parameters {:,} (shared, '
                              'weights start at 1)'.format(model.fusion_attention_parameter_count()))
+            elif args.fusion_res_attention:
+                lines.append('  fusion attention: RESIDUAL  the block reads [F, D_k, F + weights x F], weights per '
+                             'channel and per pixel from F and D_k together; parameters {:,} (shared; attention '
+                             '{:,} + block weights for F_att {:,}, which start at zero)'.format(
+                                 model.res_attention_parameter_count(),
+                                 model.res_attention_parameter_count() - sum(model.res_attention_widened.values()),
+                                 sum(model.res_attention_widened.values())))
             else:
                 lines.append('  fusion attention: off (plain concatenation)')
             if args.fusion_head_weight > 0:
@@ -663,6 +679,9 @@ def parse_args(argv=None):
     p.add_argument('--fusion-attention', action='store_true',
                    help='with --fusion-stages: weight the reconstruction difference per channel and per pixel '
                         'before it is concatenated')
+    p.add_argument('--fusion-res-attention', action='store_true',
+                   help='with --fusion-stages, instead of --fusion-attention: residual attention on the change '
+                        'features (F + weights x F), the block reads [F, D_k, F_att]')
     p.add_argument('--distill', action='store_true',
                    help='with --recon, instead of fusion: the change decoder learns from the reconstruction '
                         'side (CE on the change map, MSE on 3 decoder features); training only')
@@ -713,6 +732,10 @@ def parse_args(argv=None):
         p.error('--fusion-stages needs --recon')
     if args.fusion_attention and not args.fusion_stages:
         p.error('--fusion-attention needs --fusion-stages')
+    if args.fusion_res_attention and not args.fusion_stages:
+        p.error('--fusion-res-attention needs --fusion-stages')
+    if args.fusion_attention and args.fusion_res_attention:
+        p.error('use --fusion-attention or --fusion-res-attention, not both')
     if args.fusion_head_weight < 0:
         p.error('--fusion-head-weight must be >= 0')
     kd_weights = (('ce_weight', '--ce-weight'), ('distill_weight', '--distill-weight'),
@@ -755,7 +778,8 @@ def main(argv=None):
                             adapter_dropout=args.adapter_dropout, recon=args.recon,
                             fusion_stages=args.fusion_stages, fusion_heads=args.fusion_head_weight > 0,
                             distill=args.distill, fuse_sum=args.fuse_sum, refine=args.refine,
-                            deep_sup=args.deep_sup, fusion_attention=args.fusion_attention)
+                            deep_sup=args.deep_sup, fusion_attention=args.fusion_attention,
+                            fusion_res_attention=args.fusion_res_attention)
 
     savedir = run_dir(args)
     if os.path.isdir(savedir) and not args.resume:
@@ -838,6 +862,8 @@ def main(argv=None):
         config['fusion_head_weight'] = args.fusion_head_weight
         if args.fusion_attention:  # only then, so earlier fusion runs still resume
             config['fusion_attention'] = True
+        if args.fusion_res_attention:  # likewise
+            config['fusion_res_attention'] = True
     if args.distill:
         config['distill'] = {'ce_weight': args.ce_weight, 'distill_weight': args.distill_weight,
                              'teacher_weight': args.teacher_weight}
