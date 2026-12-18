@@ -61,6 +61,10 @@ Fusion (--fusion-stages 1/2/3, needs --recon)
     [F, D_k, F_att]; its weights for F_att start at zero, so it starts as the
     plain fusion (models/model_md.py, ResidualFusionAttention).  Shared by
     all datasets and used at test time.
+  * --att-domain (with --fusion-attention): domain-aware attention.  The
+    attention stays shared; each dataset also scales and shifts its channel
+    logits and shifts its pixel logit (899 parameters per dataset over stages
+    1-3), all starting at zero, i.e. at the shared attention.
 
 Distillation (--distill, needs --recon; instead of fusion)
   * The change decoder learns from the reconstruction side; nothing teaches
@@ -103,6 +107,19 @@ Adapter triplet loss (--triplet, needs --enc-adapters and 2+ datasets)
   * Triplet(tr) in the epoch lines is that loss, followed by the share of
     triplets still inside the margin.  0% means the loss has nothing left to
     do.  tools/triplet_stats.py measures the same on any finished run.
+
+Adapter orthogonality (--adapter-orth W, needs --enc-adapters and 2+ datasets)
+  * The directions a dataset's deepest encoder adapter (320 ch, 1/32) can add
+    to the features are the columns of its up-projection.  In a step on
+    dataset d the loss + W x overlap(d) pushes d's directions away from the
+    other datasets' (held fixed, so only d's adapter is trained by it):
+    overlap = mean squared cosine between any direction of d and any of
+    another dataset (unit columns, ||U_d^T U_o||^2 / b^2, mean over the
+    others); 0 = orthogonal, about 1/320 = 0.003 for random directions,
+    1 = all the same direction.
+  * From the first step (the adapters start at zero, so it is 0 at first).
+    No new parameters; not used at test time.  Orth(tr) in the epoch lines
+    is that overlap.
 
 Base-network improvements (each off by default; models/model_md.py)
   * --fuse-sum: the decoder reads [|d1 - d2|, d1 + d2] at every level.
@@ -326,6 +343,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
     kd_losses = {d: [] for d in args.datasets}
     side_losses = {d: [] for d in args.datasets}
     tri_losses = {d: [] for d in args.datasets}   # (loss, share of triplets inside the margin)
+    orth_losses = {d: [] for d in args.datasets}  # --adapter-orth: overlap with the other datasets' adapters
     bank = {}   # --triplet: each dataset's latest features entering the deepest encoder adapter
     use_aux = args.recon or args.deep_sup or args.triplet
     lr = None
@@ -365,6 +383,10 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
             if not use_aux:
                 output = model(pre, post, d)
                 cd_loss = loss = BCEDiceLoss(output, target)
+            if args.adapter_orth > 0:
+                overlap = model.adapter_orthogonality(d)
+                loss = loss + args.adapter_orth * overlap
+                orth_losses[d].append(overlap.item())
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -385,7 +407,7 @@ def train_epoch(args, model, optimizer, cycles, epoch, rounds_per_epoch, total_r
         return tuple(sum(col) / len(v) for col in zip(*v)) if v else None
 
     stats = {d: (mean(losses[d]), meters[d].get_scores(), mean(rec_losses[d]), mean(head_losses[d]),
-                 means(kd_losses[d]), mean(side_losses[d]), means(tri_losses[d]))
+                 means(kd_losses[d]), mean(side_losses[d]), means(tri_losses[d]), mean(orth_losses[d]))
              for d in args.datasets}
     return stats, lr
 
@@ -403,7 +425,8 @@ def fusion_tag(args):
         return ''
     return 'fus' + ''.join(str(k) for k in args.fusion_stages) + (
         '' if args.fusion_head_weight == 1.0 else 'h%g' % args.fusion_head_weight) + (
-        '-att' if args.fusion_attention else '') + ('-resatt' if args.fusion_res_attention else '')
+        '-att' if args.fusion_attention else '') + ('-dom' if args.att_domain else '') + (
+        '-resatt' if args.fusion_res_attention else '')
 
 
 def distill_tag(args):
@@ -449,7 +472,7 @@ def run_label(args):
             's' if len(args.fusion_stages) > 1 else '',
             ', '.join(str(k) for k in args.fusion_stages), args.fusion_head_weight)
         if args.fusion_attention:
-            label += ' with attention'
+            label += ' with %sattention' % ('domain-aware ' if args.att_domain else '')
         if args.fusion_res_attention:
             label += ' with residual attention'
     if args.distill:
@@ -457,6 +480,8 @@ def run_label(args):
                                                            args.teacher_weight)
     if args.triplet:
         label += ' | adapter triplet %g (margin %g)' % (args.triplet_weight, args.triplet_margin)
+    if args.adapter_orth > 0:
+        label += ' | adapter orthogonality %g' % args.adapter_orth
     if args.seed != DEFAULT_SEED:
         label += ' | seed %d' % args.seed
     return label
@@ -472,6 +497,8 @@ def run_dir(args):
         tag += '_' + distill_tag(args)
     if args.triplet:
         tag += '_' + triplet_tag(args)
+    if args.adapter_orth > 0:
+        tag += '_orth%g' % args.adapter_orth
     if base_tag(args):
         tag += '_' + base_tag(args)
     if args.seed != DEFAULT_SEED:
@@ -550,7 +577,13 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
             if args.fusion_attention:
                 lines.append('  fusion attention: ON  that difference is first weighted per channel and per pixel, '
                              'from the change features and the difference together; parameters {:,} (shared, '
-                             'weights start at 1)'.format(model.fusion_attention_parameter_count()))
+                             'weights start at 1)'.format(
+                                 model.fusion_attention_parameter_count() - len(args.datasets) * sizes.get(
+                                     'att_domain', 0)))
+                if args.att_domain:
+                    lines.append('  domain-aware: each dataset scales and shifts the channel logits and shifts the '
+                                 'pixel logit; {:,} parameters per dataset, starting at zero'.format(
+                                     sizes['att_domain']))
             elif args.fusion_res_attention:
                 lines.append('  fusion attention: RESIDUAL  the block reads [F, D_k, F + weights x F], weights per '
                              'channel and per pixel from F and D_k together; parameters {:,} (shared; attention '
@@ -593,6 +626,15 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
             'similarity; trains that adapter only' % (args.triplet_weight, args.triplet_margin)]
     else:
         lines.append('Adapter triplet loss: off')
+    if args.adapter_orth > 0:
+        lines += [
+            "Adapter orthogonality: ON  (training only, no new parameters)",
+            "  each dataset's deepest encoder adapter (320 ch, 1/32) is pushed to add features in directions "
+            "orthogonal to the other datasets' adapters (held fixed); loss + %g x overlap, overlap = mean "
+            "squared cosine between the up-projections' directions (0 orthogonal, ~0.003 random, 1 the same)"
+            % args.adapter_orth]
+    else:
+        lines.append('Adapter orthogonality: off')
     improvements = []
     if args.fuse_sum:
         improvements.append('decoder reads [|d1 - d2|, d1 + d2] at every level (+{:,} first-conv weights, '
@@ -635,6 +677,8 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
             args.teacher_weight, args.ce_weight, args.distill_weight)
     if args.triplet:
         loss += ' + %g x adapter triplet' % args.triplet_weight
+    if args.adapter_orth > 0:
+        loss += ' + %g x adapter orthogonality' % args.adapter_orth
     lines += [
         'Training: %dx%d input, batch %d per dataset, Adam lr %g (%s), loss %s, seed %d'
         % (args.inWidth, args.inHeight, args.batch_size, args.lr, args.lr_mode, loss, args.seed),
@@ -682,6 +726,12 @@ def parse_args(argv=None):
     p.add_argument('--fusion-res-attention', action='store_true',
                    help='with --fusion-stages, instead of --fusion-attention: residual attention on the change '
                         'features (F + weights x F), the block reads [F, D_k, F_att]')
+    p.add_argument('--att-domain', action='store_true',
+                   help='with --fusion-attention: each dataset also scales and shifts the attention logits '
+                        '(starting at zero)')
+    p.add_argument('--adapter-orth', type=float, default=0.0,
+                   help="with --enc-adapters and 2+ datasets: weight of the loss that makes each dataset's "
+                        "deepest encoder adapter orthogonal to the others' (0 = off)")
     p.add_argument('--distill', action='store_true',
                    help='with --recon, instead of fusion: the change decoder learns from the reconstruction '
                         'side (CE on the change map, MSE on 3 decoder features); training only')
@@ -736,6 +786,12 @@ def parse_args(argv=None):
         p.error('--fusion-res-attention needs --fusion-stages')
     if args.fusion_attention and args.fusion_res_attention:
         p.error('use --fusion-attention or --fusion-res-attention, not both')
+    if args.att_domain and not args.fusion_attention:
+        p.error('--att-domain needs --fusion-attention')
+    if args.adapter_orth < 0:
+        p.error('--adapter-orth must be >= 0')
+    if args.adapter_orth > 0 and (not args.enc_adapters or len(args.datasets) < 2):
+        p.error('--adapter-orth needs --enc-adapters and at least 2 datasets')
     if args.fusion_head_weight < 0:
         p.error('--fusion-head-weight must be >= 0')
     kd_weights = (('ce_weight', '--ce-weight'), ('distill_weight', '--distill-weight'),
@@ -779,7 +835,7 @@ def main(argv=None):
                             fusion_stages=args.fusion_stages, fusion_heads=args.fusion_head_weight > 0,
                             distill=args.distill, fuse_sum=args.fuse_sum, refine=args.refine,
                             deep_sup=args.deep_sup, fusion_attention=args.fusion_attention,
-                            fusion_res_attention=args.fusion_res_attention)
+                            fusion_res_attention=args.fusion_res_attention, att_domain=args.att_domain)
 
     savedir = run_dir(args)
     if os.path.isdir(savedir) and not args.resume:
@@ -862,6 +918,8 @@ def main(argv=None):
         config['fusion_head_weight'] = args.fusion_head_weight
         if args.fusion_attention:  # only then, so earlier fusion runs still resume
             config['fusion_attention'] = True
+            if args.att_domain:
+                config['att_domain'] = True
         if args.fusion_res_attention:  # likewise
             config['fusion_res_attention'] = True
     if args.distill:
@@ -869,6 +927,8 @@ def main(argv=None):
                              'teacher_weight': args.teacher_weight}
     if args.triplet:
         config['triplet'] = {'weight': args.triplet_weight, 'margin': args.triplet_margin}
+    if args.adapter_orth > 0:
+        config['adapter_orth'] = args.adapter_orth
     # Base-network improvements: only the ones that are on, so earlier runs still resume.
     for key, on, value in (('fuse_sum', args.fuse_sum, True), ('refine', args.refine, True),
                            ('deep_sup_weight', args.deep_sup, args.deep_sup_weight),
@@ -964,7 +1024,8 @@ def main(argv=None):
                          + ('\t Teacher(tr) = %.4f\t CE(tr) = %.4f\t MSE(tr) = %.4f\t F1 teacher(val) = %.4f'
                             % (stats[d][4] + (val[d][3]['F1'],)) if stats[d][4] is not None else '')
                          + ('\t Triplet(tr) = %.4f (%.1f%% inside margin)' % (stats[d][6][0], 100 * stats[d][6][1])
-                            if stats[d][6] is not None else '')))
+                            if stats[d][6] is not None else '')
+                         + ('\t Orth(tr) = %.4f' % stats[d][7] if stats[d][7] is not None else '')))
             if device.type == 'cuda':
                 torch.cuda.empty_cache()
     except BaseException:  # any error, including running out of GPU memory, and Ctrl+C

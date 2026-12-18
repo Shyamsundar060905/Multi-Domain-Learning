@@ -56,6 +56,17 @@ for F_att starting at zero, so the untrained change map is the plain
 fusion's.  Those extra weights are added after every other part is made,
 so every other starting weight is the plain fusion's too.  Shared by all
 datasets; used at test time.
+``att_domain`` (needs fusion_attention): domain-aware fusion attention.  The
+attention stays shared, but each dataset gets a scale and a shift of its
+channel logits and a shift of its pixel logit (AttentionShift: 2 x 448 + 3 =
+899 parameters per dataset over stages 1-3), all zero at the start, so it
+starts as the shared attention.  Each dataset can then trust different
+reconstruction channels.
+
+Adapter orthogonality (--adapter-orth in tools/train_md.py; adds no module):
+``adapter_orthogonality`` measures how much one dataset's deepest encoder
+adapter overlaps with the other datasets' ones; the loss pushes each
+dataset's adapter to correct the features in its own directions.
 
 Optional distillation, ``distill`` (needs recon; instead of fusion): the
 change decoder learns from the reconstruction side, during training only.
@@ -249,6 +260,20 @@ class FusionHead(nn.Module):
         return torch.sigmoid(self.classifier(x))
 
 
+class AttentionShift(nn.Module):
+    """One dataset's adjustment of a FusionAttention (``att_domain``): channel logit x (1 + gamma)
+    + beta, pixel logit + bias.  All zero at the start, i.e. the shared attention unchanged."""
+
+    def __init__(self, channels):
+        super(AttentionShift, self).__init__()
+        self.gamma = nn.Parameter(torch.zeros(1, channels, 1, 1))
+        self.beta = nn.Parameter(torch.zeros(1, channels, 1, 1))
+        self.bias = nn.Parameter(torch.zeros(1, 1, 1, 1))
+
+    def shift(self, by_channel, by_pixel):
+        return by_channel * (1 + self.gamma) + self.beta, by_pixel + self.bias
+
+
 class FusionAttention(nn.Module):
     """Weights one reconstruction difference D_k before it joins the change decoder.
 
@@ -258,9 +283,11 @@ class FusionAttention(nn.Module):
              weight per pixel (where to trust D_k).
     Both end in 2 x sigmoid, so weights lie in (0, 2); the last convs start at zero, so every
     weight starts at exactly 1 and the module starts by returning D_k unchanged.
+    ``datasets`` (att_domain): each dataset also gets an AttentionShift of both logits before the
+    sigmoid, all zero at the start (``domain``, a PerDataset; the model sets its active dataset).
     """
 
-    def __init__(self, change_channels, recon_channels, reduction=16):
+    def __init__(self, change_channels, recon_channels, reduction=16, datasets=None):
         super(FusionAttention, self).__init__()
         hidden = max(recon_channels // reduction, 8)
         self.channel = nn.Sequential(
@@ -271,6 +298,9 @@ class FusionAttention(nn.Module):
         for last in (self.channel[2], self.spatial):
             nn.init.zeros_(last.weight)
             nn.init.zeros_(last.bias)
+        self.domain = None
+        if datasets:
+            self.domain = PerDataset(OrderedDict((d, AttentionShift(recon_channels)) for d in datasets))
 
     def weights(self, change, diff):
         """(N x C x 1 x 1 channel weights, N x 1 x H x W spatial weights) for ``diff``."""
@@ -278,7 +308,12 @@ class FusionAttention(nn.Module):
                             F.adaptive_max_pool2d(diff, 1)], dim=1)
         maps = torch.cat([change.mean(dim=1, keepdim=True), change.max(dim=1, keepdim=True)[0],
                           diff.mean(dim=1, keepdim=True), diff.max(dim=1, keepdim=True)[0]], dim=1)
-        return 2 * torch.sigmoid(self.channel(pooled)), 2 * torch.sigmoid(self.spatial(maps))
+        by_channel, by_pixel = self.channel(pooled), self.spatial(maps)
+        if self.domain is not None:
+            if self.domain.active is None:
+                raise RuntimeError('domain-aware attention used before a dataset was set')
+            by_channel, by_pixel = self.domain.per_dataset[self.domain.active].shift(by_channel, by_pixel)
+        return 2 * torch.sigmoid(by_channel), 2 * torch.sigmoid(by_pixel)
 
     def forward(self, change, diff):
         by_channel, by_pixel = self.weights(change, diff)
@@ -427,7 +462,7 @@ class MultiDatasetNet(nn.Module):
                  dec_adapters=False, adapter_reduction=16, adapter_dropout=0.1, base=None,
                  recon=False, fusion_stages=(), fusion_heads=True, distill=False,
                  fuse_sum=False, refine=False, deep_sup=False, fusion_attention=False,
-                 fusion_res_attention=False):
+                 fusion_res_attention=False, att_domain=False):
         super(MultiDatasetNet, self).__init__()
         datasets = list(datasets)
         if not datasets or len(set(datasets)) != len(datasets):
@@ -447,6 +482,8 @@ class MultiDatasetNet(nn.Module):
             raise ValueError('residual fusion attention needs at least one fusion stage')
         if fusion_attention and fusion_res_attention:
             raise ValueError('use either fusion attention or residual fusion attention, not both')
+        if att_domain and not fusion_attention:
+            raise ValueError('domain-aware attention (att_domain) needs fusion_attention')
         self.datasets = datasets
         if base is None:
             base = BaseNet(3, 1)
@@ -544,11 +581,16 @@ class MultiDatasetNet(nn.Module):
                 nn.init.normal_(head.weight, std=0.01)
                 nn.init.constant_(head.bias, math.log(SIDE_PRIOR / (1.0 - SIDE_PRIOR)))
         # Attention on the fused reconstruction differences: one module per fusion stage, no BatchNorm.
+        # att_domain adds only zero tensors, so the shared attention starts the same with or without it.
         self.fusion_attention = None
+        self.att_domain = []
         if fusion_attention:
             torch.set_rng_state(rng)
             self.fusion_attention = nn.ModuleDict(OrderedDict(
-                (str(k), FusionAttention(FUSION_TARGETS[k][1], RECON_WIDTHS[k - 1])) for k in fusion_stages))
+                (str(k), FusionAttention(FUSION_TARGETS[k][1], RECON_WIDTHS[k - 1],
+                                         datasets=datasets if att_domain else None)) for k in fusion_stages))
+            if att_domain:
+                self.att_domain = [fa.domain for fa in self.fusion_attention.values()]
         # Residual attention: made last, from the saved random state, so every other part starts as in
         # the plain fusion model.  Each fused block's first conv gets F_att's channels after D_k's,
         # weights at zero (so the untrained change map is the plain fusion's).
@@ -574,7 +616,7 @@ class MultiDatasetNet(nn.Module):
                                    % (part, len(mods), want))
         self.switches = on
         self._per_dataset = ([m for mods in self.parts.values() for m in mods] + self.recon_bn + self.fusion_bn
-                             + self.refine_bn)
+                             + self.refine_bn + self.att_domain)
 
     # ------------------------------------------------------------------
     def set_dataset(self, dataset):
@@ -601,6 +643,26 @@ class MultiDatasetNet(nn.Module):
                     x = self.enc_adapters[TAPS.index(idx)](x)
                 feats.append(x)
         return feats
+
+    def adapter_orthogonality(self, dataset):
+        """Overlap between ``dataset``'s deepest encoder adapter and the other datasets' ones
+        (--adapter-orth): the directions an adapter can ADD to the features are the columns of its
+        up-projection U (320 x b); with unit columns, overlap = mean over the other datasets of
+        ||U_d^T U_o||_F^2 / b^2, the mean squared cosine between any direction of d and any of o.
+        0 = orthogonal; about 1/320 for random directions; 1 = all the same direction.  The other
+        datasets' U are held fixed, so only ``dataset``'s adapter is trained by it.  Columns
+        shorter than 1e-3 are not scaled up (the adapters start at zero)."""
+        if self.enc_adapters is None or len(self.datasets) < 2:
+            raise RuntimeError('adapter_orthogonality needs enc_adapters and at least 2 datasets')
+        per = self.enc_adapters[-1].per_dataset
+
+        def unit_columns(d):
+            return F.normalize(per[d].up.weight.flatten(1), dim=0, eps=1e-3)
+
+        own = unit_columns(dataset)
+        terms = [(own.t() @ unit_columns(o).detach()).pow(2).mean()
+                 for o in self.datasets if o != dataset]
+        return torch.stack(terms).mean()
 
     def adapter_embedding(self, x, dataset):
         """Unit vectors (N x 320) for the triplet loss: what ``dataset``'s deepest encoder adapter
@@ -736,6 +798,8 @@ class MultiDatasetNet(nn.Module):
             groups.append(('fusion_bn', self.fusion_bn))
         if self.refine is not None:
             groups.append(('refine_bn', self.refine_bn))
+        if self.att_domain:
+            groups.append(('att_domain', self.att_domain))
         return OrderedDict((part, sum(q.numel() for m in mods for q in m.per_dataset[d].parameters()))
                            for part, mods in groups)
 

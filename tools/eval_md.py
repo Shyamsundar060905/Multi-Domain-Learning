@@ -52,7 +52,8 @@ def build_model(config):
         fusion_heads=config.get('fusion_head_weight', 1.0) > 0, distill='distill' in config,
         fuse_sum=config.get('fuse_sum', False), refine=config.get('refine', False),
         deep_sup='deep_sup_weight' in config, fusion_attention=config.get('fusion_attention', False),
-        fusion_res_attention=config.get('fusion_res_attention', False))
+        fusion_res_attention=config.get('fusion_res_attention', False),
+        att_domain=config.get('att_domain', False))
 
 
 @torch.no_grad()

@@ -59,6 +59,12 @@ about a minute:
    and read F_att with weights at zero (so a trained plain fusion model gives
    the same change map), parameter counts, all stages get gradient, output
    = F + weights x F, date-swap symmetry, per-dataset isolation, refusals.
+12c. Domain-aware attention (--att-domain): only zero per-dataset shifts are
+   added (same change map as the shared attention), parameter counts, each
+   dataset trains only its own shifts and gets its own weights, refusals.
+12d. Adapter orthogonality (--adapter-orth): 0 at the start, equals a by-hand
+   computation, trains only the step's own deepest encoder adapter, and
+   goes down when trained.
 13. tools/train_md.py end to end on tiny synthetic data: two datasets with
    every part on, a refused re-run, --resume, one dataset with every part
    off, one dataset with --recon, one with --recon and fusion at stage 2,
@@ -73,6 +79,7 @@ about a minute:
    A run with --triplet, and tools/triplet_stats.py on it and on an older run.
    A run with --fusion-attention, rebuilt by tools/eval_md.py.
    A run with --fusion-res-attention, resumed and rebuilt by tools/eval_md.py.
+   A two-dataset run with --att-domain and --adapter-orth, resumed and rebuilt.
 """
 import contextlib
 import copy
@@ -965,6 +972,105 @@ for kw, why in ((dict(recon=True), 'residual attention without a fusion stage'),
         refused_r = True
     check(refused_r, '%s is refused' % why)
 
+print('\n=== 12c. domain-aware fusion attention (--att-domain) ===')
+DOM = 2 * (256 + 128 + 64) + 3   # per dataset: gamma and beta per channel of D_k, one pixel bias per stage: 899
+torch.manual_seed(10)
+ms = MultiDatasetNet(DS, base=copy.deepcopy(base), fusion_attention=True, **dict(ALL_ON, **FUS123))
+rng_s = torch.get_rng_state()
+torch.manual_seed(10)
+md = MultiDatasetNet(DS, base=copy.deepcopy(base), fusion_attention=True, att_domain=True, **dict(ALL_ON, **FUS123))
+check(torch.equal(rng_s, torch.get_rng_state()), 'domain-aware on or off: same random stream afterwards')
+ss, sd_ = ms.state_dict(), md.state_dict()
+new_keys = [k for k in sd_ if k not in ss]
+check(all(torch.equal(ss[k], sd_[k]) for k in ss)
+      and new_keys and all('.domain.per_dataset.' in k and sd_[k].abs().sum().item() == 0 for k in new_keys),
+      'domain-aware on or off: every other weight starts the same; the only new tensors are the per-dataset '
+      'shifts, all zero')
+check(md.part_sizes()['att_domain'] == DOM and count(md) == count(ms) + len(DS) * DOM
+      and md.fusion_attention_parameter_count() == 22127 + len(DS) * DOM,
+      '{:,} parameters per dataset (stages 1-3), used for the change map'.format(DOM))
+opt = torch.optim.Adam(ms.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+for d_ in DS:
+    rec_step(ms, opt, d_)
+left = md.load_state_dict(ms.state_dict(), strict=False)
+ms.eval()
+md.eval()
+with torch.no_grad():
+    d = max(max_diff(ms(x1, x2, d_), md(x1, x2, d_)) for d_ in DS)
+check(d <= 1e-6 and not left.unexpected_keys and all('.domain.' in k for k in left.missing_keys),
+      'zero shifts on a trained attention model: same change map for every dataset (max |difference| %.1e)' % d)
+opt = torch.optim.Adam(md.parameters(), 5e-4, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
+for d_ in ('LEVIR', 'SYSU', 'WHU', 'LEVIR', 'SYSU'):
+    rec_step(md, opt, d_)
+before = {k: v.clone() for k, v in md.state_dict().items()}
+rec_step(md, opt, 'WHU')
+after = md.state_dict()
+moved = [k for k in before if ('.per_dataset.LEVIR.' in k or '.per_dataset.SYSU.' in k)
+         and not torch.equal(before[k], after[k])]
+check(not moved and any(not torch.equal(before[k], after[k]) for k in after if '.domain.per_dataset.WHU.' in k),
+      "a WHU step trains WHU's shifts and changes no LEVIR/SYSU tensor (%d changed)" % len(moved))
+md.eval()
+att_d = md.fusion_attention['2']
+p_d, q_d = torch.randn(2, 64, 8, 8), torch.randn(2, 128, 8, 8)
+with torch.no_grad():
+    for d_ in DS:
+        att_d.domain.per_dataset[d_].gamma.normal_(0, 0.5)
+        att_d.domain.per_dataset[d_].beta.normal_(0, 0.5)
+        att_d.domain.per_dataset[d_].bias.normal_(0, 0.5)
+    w_d = {}
+    for d_ in DS:
+        md.set_dataset(d_)
+        w_d[d_] = att_d.weights(p_d, q_d)
+    sw = max_diff(md(x1, x2, 'SYSU'), md(x2, x1, 'SYSU'))
+check(all(max_diff(w_d['LEVIR'][i], w_d[o][i]) > 0 for o in ('WHU', 'SYSU') for i in (0, 1))
+      and all(w.min().item() > 0 and w.max().item() < 2 for v in w_d.values() for w in v),
+      'with non-zero shifts each dataset gets its own channel and pixel weights, still between 0 and 2')
+check(sw <= 1e-6, 'domain-aware: same change map with the dates swapped (max |difference| %.1e)' % sw)
+try:
+    MultiDatasetNet(['LEVIR'], att_domain=True, base=copy.deepcopy(base), **FUS123)
+    refused_dom = False
+except ValueError:
+    refused_dom = True
+check(refused_dom, 'domain-aware attention without --fusion-attention is refused')
+
+print('\n=== 12d. adapter orthogonality (--adapter-orth) ===')
+mo = MultiDatasetNet(DS, base=copy.deepcopy(base), **ALL_ON)
+check(mo.adapter_orthogonality('LEVIR').item() == 0, 'untrained (adapters at zero): overlap 0')
+torch.manual_seed(11)
+common_dir = torch.randn(320, 1)
+with torch.no_grad():
+    for d_ in DS:   # every dataset's 20 directions share one common direction plus noise
+        up = mo.enc_adapters[-1].per_dataset[d_].up.weight
+        up.copy_((0.3 * torch.randn(320, up.shape[1]) + common_dir).view_as(up))
+
+
+def overlap_by_hand(model, dataset):
+    ups = {d_: model.enc_adapters[-1].per_dataset[d_].up.weight.detach().flatten(1) for d_ in model.datasets}
+    u = {d_: v / v.norm(dim=0, keepdim=True) for d_, v in ups.items()}
+    return sum(((u[dataset].t() @ u[o]) ** 2).mean().item()
+               for o in model.datasets if o != dataset) / (len(model.datasets) - 1)
+
+
+ov = mo.adapter_orthogonality('LEVIR')
+check(abs(ov.item() - overlap_by_hand(mo, 'LEVIR')) <= 1e-5 and 0.5 < ov.item() <= 1,
+      'overlap = mean squared cosine between the datasets\' directions (%.3f here, where they share one '
+      'direction)' % ov.item())
+mo.zero_grad(set_to_none=True)
+ov.backward()
+got = {name for name, q in mo.named_parameters() if q.grad is not None and q.grad.abs().sum().item() > 0}
+check(got == {'enc_adapters.4.per_dataset.LEVIR.up.weight'},
+      "its gradient reaches LEVIR's deepest encoder adapter only (up-projection)")
+opt = torch.optim.Adam([mo.enc_adapters[-1].per_dataset['LEVIR'].up.weight], 1e-2)
+curve = []
+for _ in range(60):
+    l_o = mo.adapter_orthogonality('LEVIR')
+    opt.zero_grad(set_to_none=True)
+    l_o.backward()
+    opt.step()
+    curve.append(l_o.item())
+check(curve[-1] < 0.5 * curve[0], 'training on it makes the adapter orthogonal to the others: overlap %.3f -> %.3f '
+      'in 60 steps' % (curve[0], curve[-1]))
+
 print('\n=== 13. tools/train_md.py end to end (synthetic data, CPU) ===')
 tmp = tempfile.mkdtemp(prefix='check_md_')
 rng = np.random.RandomState(0)
@@ -1275,6 +1381,39 @@ try:
             except SystemExit:
                 refused_ra = True
         check(refused_ra, '%s is refused' % why)
+
+    # Domain-aware attention and adapter orthogonality together, end to end (two datasets, stage 2).
+    check('Adapter orthogonality: off' in log and 'Orth(tr)' not in log,
+          'without --adapter-orth: header says off; epoch lines as before')
+    dom_cmd = two + ['--recon', '--recon-weight', '0.5', '--fusion-stages', '2', '--fusion-attention', '--att-domain',
+                     '--adapter-orth', '1']
+    logd = run(dom_cmd)
+    ddir = os.path.join(tmp, 'results_md_LEVIR-WHU_bn-enc-diff-dec_rec0.5_fus2-att-dom_orth1_iter_8_lr_0.0005')
+    check('EXPERIMENT: LEVIR-WHU | bn-enc-diff-dec | recon 0.5 | fusion stage 2 (head weight 1) with domain-aware '
+          'attention | adapter orthogonality 1' in logd
+          and '  domain-aware: each dataset scales and shifts' in logd and 'att_domain {:,}'.format(2 * 128 + 1) in logd
+          and 'Adapter orthogonality: ON' in logd and os.path.isdir(ddir)
+          and len(re.findall(r'Orth\(tr\) = \d+\.\d{4}', logd)) >= 2 and '[WHU] Test :' in logd,
+          'with --att-domain --adapter-orth: header says so ({:,} per-dataset attention parameters at stage 2), run '
+          'folder ..._fus2-att-dom_orth1_..., epoch lines add Orth(tr), test runs'.format(2 * 128 + 1))
+    check('=> resumed from' in run(dom_cmd + ['--resume']), 'with --att-domain --adapter-orth: --resume reloads the run')
+    for ds_ in ('LEVIR', 'WHU'):
+        want = re.search(r'\[%s\] Test :.*F1 \(te\) = (\d\.\d{4})' % ds_, logd).group(1)
+        got = re.search(r'\[%s\][^\[]*?standard \(0\.5, no flips\)\s+F1 (\d\.\d{4})' % ds_, eval_run(ddir, []))
+        check(got is not None and got.group(1) == want,
+              "eval_md.py rebuilds the domain-aware run: %s's 'standard' F1 equals train_md.py's test F1" % ds_)
+    for bad, why in ((['--datasets', 'LEVIR', '--recon', '--fusion-stages', '2', '--att-domain'],
+                      '--att-domain without --fusion-attention'),
+                     (['--datasets', 'LEVIR', 'WHU', '--adapter-orth', '1'], '--adapter-orth without --enc-adapters'),
+                     (['--datasets', 'LEVIR', '--enc-adapters', '--adapter-orth', '1'], '--adapter-orth with one dataset'),
+                     (['--datasets', 'LEVIR', 'WHU', '--enc-adapters', '--adapter-orth', '-1'], '--adapter-orth -1')):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                train_md.parse_args(bad + common)
+                refused_d = False
+            except SystemExit:
+                refused_d = True
+        check(refused_d, '%s is refused' % why)
 
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch
