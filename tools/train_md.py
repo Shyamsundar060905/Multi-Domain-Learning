@@ -133,11 +133,19 @@ Base-network improvements (each off by default; models/model_md.py)
   shared, adapters), so a gain is not mistaken for an adapter effect.
   Test-time flips and a val-chosen threshold are in tools/eval_md.py.
 
+Less training data (--train-fraction F, 0 < F <= 1, default 1)
+  * Each dataset trains on round(F x its train tiles), a fixed random subset
+    chosen from --seed only (its own random generator, so the starting
+    weights are the same as a full-data run); val and test stay whole.  The
+    kept file names are written to train_subset_<dataset>.txt in the run
+    folder.  --max_steps is unchanged, so the run takes as many steps as a
+    full-data run and makes more passes over the smaller set.
+
 Run folder
   * Named after the datasets, the per-dataset parts, the reconstruction weight,
     the fusion stages, the triplet loss, the base-network improvements,
-    --max_steps and --lr; a --seed other than 2333 adds _seed<N>, so repeats
-    with different seeds do not collide.
+    --train-fraction (_train<F>), --max_steps and --lr; a --seed other than
+    2333 adds _seed<N>, so repeats with different seeds do not collide.
   * A new run refuses to start if its folder exists (add --resume to continue
     it).  A new run that stops before its first checkpoint (saved after
     epoch 1) -- an error such as a full GPU, or Ctrl+C -- removes its folder
@@ -482,6 +490,8 @@ def run_label(args):
         label += ' | adapter triplet %g (margin %g)' % (args.triplet_weight, args.triplet_margin)
     if args.adapter_orth > 0:
         label += ' | adapter orthogonality %g' % args.adapter_orth
+    if args.train_fraction < 1:
+        label += ' | %g%% of training tiles' % (100 * args.train_fraction)
     if args.seed != DEFAULT_SEED:
         label += ' | seed %d' % args.seed
     return label
@@ -499,12 +509,23 @@ def run_dir(args):
         tag += '_' + triplet_tag(args)
     if args.adapter_orth > 0:
         tag += '_orth%g' % args.adapter_orth
+    if args.train_fraction < 1:
+        tag += '_train%g' % args.train_fraction
     if base_tag(args):
         tag += '_' + base_tag(args)
     if args.seed != DEFAULT_SEED:
         tag += '_seed%d' % args.seed
     return '%s_%s_%s_iter_%d_lr_%s' % (args.savedir, '-'.join(args.datasets), tag,
                                        args.max_steps, str(args.lr))
+
+
+def train_subset(n, fraction, seed):
+    """Indices (sorted) of the training tiles kept with --train-fraction: round(fraction x n) of
+    the n tiles, at least 1, a random choice that depends only on n, fraction and seed.  It uses
+    its own random generator, so the model starts from exactly the same weights as a full-data
+    run."""
+    k = max(1, int(round(fraction * n)))
+    return sorted(int(i) for i in np.random.RandomState(seed).permutation(n)[:k])
 
 
 def remove_unfinished_run(savedir, own_files):
@@ -531,9 +552,13 @@ def describe(args, model, total_params, shared_params, per_dataset, sizes):
     """Header lines saying what this run is (printed and written to the log)."""
     bar = '=' * 78
     lines = [bar, 'EXPERIMENT: ' + run_label(args), bar,
-             'Datasets: %s  (data root %s)' % (', '.join(args.datasets), args.data_root),
-             'Per-dataset parts (each dataset gets its own copy):',
-             '  %-5s  %-38s  %7s  %14s' % ('', 'part', 'modules', 'params/dataset')]
+             'Datasets: %s  (data root %s)' % (', '.join(args.datasets), args.data_root)]
+    if args.train_fraction < 1:
+        lines.append('Training tiles: %g%% of each train split (fixed random subset from seed %d, listed in '
+                     'train_subset_<dataset>.txt in the run folder); val and test unchanged'
+                     % (100 * args.train_fraction, args.seed))
+    lines += ['Per-dataset parts (each dataset gets its own copy):',
+              '  %-5s  %-38s  %7s  %14s' % ('', 'part', 'modules', 'params/dataset')]
     for flag, _, desc in PART_INFO:
         on = getattr(args, flag)
         lines.append('  %-5s  %-38s  %7s  %14s' % (
@@ -759,7 +784,12 @@ def parse_args(argv=None):
     p.add_argument('--aug-rot90', action='store_true', help='augmentation: random 90-degree rotations')
     p.add_argument('--aug-color', action='store_true',
                    help='augmentation: brightness / contrast jitter, separately per date')
+    p.add_argument('--train-fraction', type=float, default=1.0,
+                   help='train on this fraction of each dataset\'s train split (a fixed random subset chosen '
+                        'from --seed; val and test unchanged; default 1 = all)')
     args = p.parse_args(argv)
+    if not 0 < args.train_fraction <= 1:
+        p.error('--train-fraction must be in (0, 1]')
     if args.deep_sup and not args.deep_sup_weight > 0:
         p.error('--deep-sup-weight must be > 0')
     if args.aug_rot90 and args.inWidth != args.inHeight:
@@ -874,9 +904,15 @@ def main(argv=None):
     ])
 
     loaders = {}
+    subsets = {}   # dataset -> training file names kept, with --train-fraction < 1
     for d in args.datasets:
         sets = {s: myDataLoader.Dataset(s, file_root=roots[d], transform=train_tf if s == 'train' else eval_tf)
                 for s in SPLITS}
+        n_all = len(sets['train'])
+        if args.train_fraction < 1:
+            keep = train_subset(n_all, args.train_fraction, args.seed)
+            subsets[d] = [sets['train'].file_list[i] for i in keep]
+            sets['train'] = torch.utils.data.Subset(sets['train'], keep)
         loaders[d] = {
             'train': torch.utils.data.DataLoader(
                 sets['train'], batch_size=args.batch_size, shuffle=True,
@@ -890,8 +926,9 @@ def main(argv=None):
         }
         if len(loaders[d]['train']) == 0:
             raise SystemExit('%s: fewer training tiles than one batch' % d)
-        print('  %-5s train %d tiles (%d batches per pass), val %d, test %d' % (
-            d, len(sets['train']), len(loaders[d]['train']), len(sets['val']), len(sets['test'])))
+        print('  %-5s train %d%s tiles (%d batches per pass), val %d, test %d' % (
+            d, len(sets['train']), ' of %d' % n_all if args.train_fraction < 1 else '',
+            len(loaders[d]['train']), len(sets['val']), len(sets['test'])))
 
     rounds_per_epoch = min(len(loaders[d]['train']) for d in args.datasets)
     max_epochs = int(np.ceil(args.max_steps / rounds_per_epoch))
@@ -929,6 +966,8 @@ def main(argv=None):
         config['triplet'] = {'weight': args.triplet_weight, 'margin': args.triplet_margin}
     if args.adapter_orth > 0:
         config['adapter_orth'] = args.adapter_orth
+    if args.train_fraction < 1:  # only then, so earlier runs still resume
+        config['train_fraction'] = args.train_fraction
     # Base-network improvements: only the ones that are on, so earlier runs still resume.
     for key, on, value in (('fuse_sum', args.fuse_sum, True), ('refine', args.refine, True),
                            ('deep_sup_weight', args.deep_sup, args.deep_sup_weight),
@@ -969,9 +1008,14 @@ def main(argv=None):
             raise SystemExit('%s appeared while this run was being set up (another start of the same '
                              'command?); leaving it alone.' % savedir)
     log_path = os.path.join(savedir, args.logFile)
+    subset_paths = {d: os.path.join(savedir, 'train_subset_%s.txt' % d) for d in subsets}
     have_checkpoint = args.resume
     logger = None
     try:
+        if not args.resume:
+            for d, names in subsets.items():
+                with open(subset_paths[d], 'w') as f:
+                    f.write('\n'.join(names) + '\n')
         logger = open(log_path, 'a' if args.resume else 'w')
         if args.resume:
             logger.write('Resumed: next epoch %d\n' % start_epoch)
@@ -1034,7 +1078,8 @@ def main(argv=None):
                 logger.close()
             sys.stdout.flush()
             print('\nThis run stopped before its first checkpoint (saved after epoch 1), so there is nothing '
-                  'to resume; ' + remove_unfinished_run(savedir, [log_path, best_path, ckpt_path])
+                  'to resume; ' + remove_unfinished_run(savedir, [log_path, best_path, ckpt_path]
+                                                          + list(subset_paths.values()))
                   + ' What stopped it is printed below.', file=sys.stderr)
             sys.stderr.flush()
         raise

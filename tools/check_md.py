@@ -80,6 +80,8 @@ about a minute:
    A run with --fusion-attention, rebuilt by tools/eval_md.py.
    A run with --fusion-res-attention, resumed and rebuilt by tools/eval_md.py.
    A two-dataset run with --att-domain and --adapter-orth, resumed and rebuilt.
+   A two-dataset run with --train-fraction 0.5 (subset size, the subset files,
+   the random streams untouched, resume, eval_md.py, refusals).
 """
 import contextlib
 import copy
@@ -1414,6 +1416,54 @@ try:
             except SystemExit:
                 refused_d = True
         check(refused_d, '%s is refused' % why)
+
+    # Less training data (--train-fraction), end to end (two datasets).
+    np_state = np.random.get_state()
+    torch_state = torch.get_rng_state()
+    picks = {n: train_md.train_subset(n, 0.45, 2333) for n in (6096, 7120, 12000)}
+    check(all(np.array_equal(a, b) for a, b in zip(np_state[1:3], np.random.get_state()[1:3]))
+          and torch.equal(torch_state, torch.get_rng_state()),
+          'train_subset uses its own random generator (numpy and torch random streams untouched)')
+    check({n: len(p) for n, p in picks.items()} == {6096: 2743, 7120: 3204, 12000: 5400}
+          and all(p == sorted(set(p)) and 0 <= p[0] and p[-1] < n for n, p in picks.items())
+          and picks[7120] == train_md.train_subset(7120, 0.45, 2333)
+          and picks[7120] != train_md.train_subset(7120, 0.45, 7),
+          'train_subset at 0.45: WHU 2743 / LEVIR 3204 / SYSU 5400 tiles, sorted, no repeats, the same every '
+          'time for one seed and different for another')
+    check('Training tiles:' not in log, 'without --train-fraction: no training-tiles line in the header')
+    frac_cmd = two + ['--train-fraction', '0.5']
+    logt = run(frac_cmd)
+    tdir = os.path.join(tmp, 'results_md_LEVIR-WHU_bn-enc-diff-dec_train0.5_iter_8_lr_0.0005')
+    check('EXPERIMENT: LEVIR-WHU | bn-enc-diff-dec | 50% of training tiles' in logt
+          and 'Training tiles: 50% of each train split (fixed random subset from seed 2333' in logt
+          and '  LEVIR train 6 of 12 tiles (3 batches per pass), val 4, test 4' in logt
+          and '  WHU   train 4 of 8 tiles (2 batches per pass), val 4, test 4' in logt
+          and 'Schedule: 2 rounds/epoch x 4 epochs = 8 rounds = 16 optimizer steps (8 per dataset)' in logt
+          and os.path.isdir(tdir) and '[WHU] Test :' in logt,
+          'with --train-fraction 0.5: header says so, LEVIR keeps 6 of 12 tiles and WHU 4 of 8 (val and test '
+          'whole), same 8 steps per dataset over more epochs, run folder ..._train0.5_...')
+    kept = {}
+    for ds_, n_all, n_keep in (('LEVIR', 12, 6), ('WHU', 8, 4)):
+        with open(os.path.join(tdir, 'train_subset_%s.txt' % ds_)) as f:
+            kept[ds_] = f.read().split()
+        check(kept[ds_] == ['train_%d.png' % i for i in train_md.train_subset(n_all, 0.5, 2333)]
+              and len(kept[ds_]) == n_keep,
+              'train_subset_%s.txt lists the %d tiles kept' % (ds_, n_keep))
+    check('=> resumed from' in run(frac_cmd + ['--resume']), 'with --train-fraction: --resume reloads the run')
+    with open(os.path.join(tdir, 'train_subset_LEVIR.txt')) as f:
+        check(f.read().split() == kept['LEVIR'], 'with --train-fraction: --resume keeps the same subset')
+    want = re.search(r'\[LEVIR\] Test :.*F1 \(te\) = (\d\.\d{4})', logt).group(1)
+    got = re.search(r'\[LEVIR\][^\[]*?standard \(0\.5, no flips\)\s+F1 (\d\.\d{4})', eval_run(tdir, []))
+    check(got is not None and got.group(1) == want,
+          "eval_md.py on a --train-fraction run: LEVIR's 'standard' F1 equals train_md.py's test F1")
+    for bad in ('0', '1.5', '-0.2'):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                train_md.parse_args(two + ['--train-fraction', bad])
+                refused_t = False
+            except SystemExit:
+                refused_t = True
+        check(refused_t, '--train-fraction %s is refused' % bad)
 
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch
