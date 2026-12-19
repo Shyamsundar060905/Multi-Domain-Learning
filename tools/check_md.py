@@ -1282,6 +1282,24 @@ try:
     ev0 = eval_run(bdir, [])
     check('Test-time flips: off' in ev0 and 'flips (0.5)' not in ev0 and 'flips + val' not in ev0
           and 'val thresh. (' in ev0, 'eval_md.py without --tta: no flips lines, val threshold only')
+    check('one thresh.' not in ev0 and 'test P   test R' not in ev0, 'eval_md.py without --curve: no threshold table')
+    evc = eval_run(rdir, ['--tta', '--curve'])
+    one = re.search(r'one thresh\.\s+(\d\.\d{4})\s+\(threshold (0\.\d{2}) for every dataset', evc)
+    curve_ok, one_f1 = one is not None, {}
+    for ds_ in ('LEVIR', 'WHU'):
+        blk = re.search(r'\[%s\] test\n(.*?)(?=\n\[|\nMean test F1)' % ds_, evc, re.S)
+        text = blk.group(1) if blk else ''
+        rows_c = re.findall(r'^\s+(0\.\d{2})( \*|  )\s+(\d\.\d{4})\s+(\d\.\d{4})\s+\d\.\d{4}\s+\d\.\d{4}$',
+                            text, re.M)
+        chosen = re.search(r'flips \+ val thresh\. \((0\.\d{2})\)\s+F1 (\d\.\d{4})', text)
+        star = [r for r in rows_c if r[1] == ' *']
+        curve_ok = (curve_ok and len(rows_c) == 19 and len(star) == 1 and chosen is not None
+                    and star[0][0] == chosen.group(1) and star[0][3] == chosen.group(2))
+        if curve_ok:
+            one_f1[ds_] = float([r[3] for r in rows_c if r[0] == one.group(2)][0])
+    check(curve_ok and abs(float(np.mean(list(one_f1.values()))) - float(one.group(1))) < 2e-4,
+          'eval_md.py --curve: 19 thresholds per dataset, the starred one is the val choice with its test F1, and '
+          'the one-threshold mean equals the table at that threshold')
 
     # Adapter triplet loss, end to end, then tools/triplet_stats.py on this run and on one without it.
     check('Adapter triplet loss: off' in log and 'Triplet(tr)' not in log,

@@ -16,6 +16,10 @@ best_model.pth, and for each dataset prints the test scores:
                 split (searched over 0.05, 0.10, ..., 0.95), applied to test;
                 with --tta the threshold is chosen and applied with flips.
 
+With --curve it also prints, per dataset, val and test F1 at every threshold
+(* marks the val choice), and the scores with ONE threshold for every dataset,
+chosen on the mean val F1 ('one thresh.').
+
 The threshold is chosen on val only, never on test, so the test score stays
 honest.  If you report these numbers, use the same option for every row of a
 comparison and say so in the paper.  The lines are also appended to
@@ -104,6 +108,9 @@ def main(argv=None):
     p.add_argument('--batch_size', type=int, default=32)
     p.add_argument('--num_workers', type=int, default=4)
     p.add_argument('--device', default='cuda')
+    p.add_argument('--curve', action='store_true',
+                   help='also print val and test F1 at every threshold (* = the val choice), and the scores '
+                        'with ONE threshold for every dataset, chosen on the mean val F1')
     args = p.parse_args(argv)
     data_root = os.path.expanduser(args.data_root)
     ckpt_path = os.path.join(args.run_dir, 'checkpoint.pth.tar')
@@ -130,6 +137,7 @@ def main(argv=None):
              % ('ON (4 flips)' if args.tta else 'off', THRESHOLDS[0], THRESHOLDS[-1])]
     print('\n'.join(lines))
     summary = {'standard': [], 'flips': [], 'val thresh.': []}
+    per_val, per_test = {}, {}   # for --curve's one-threshold line
     for d in config['datasets']:
         root = os.path.join(data_root, d)
         loaders = {s: torch.utils.data.DataLoader(
@@ -153,6 +161,15 @@ def main(argv=None):
         rows.append(fmt('%sval thresh. (%.2f)' % ('flips + ' if args.tta else '', best_t), chosen,
                         '   (val F1 %.4f at %.2f, %.4f at 0.50)' % (val_f1[best_t], best_t, val_f1[0.5])))
         summary['val thresh.'].append(chosen['F1'])
+        per_val[d], per_test[d] = val_f1, test_cms
+        if args.curve:
+            rows.append('  %sthreshold   val F1   test F1   test P   test R'
+                        % ('flips, ' if args.tta else ''))
+            for t in THRESHOLDS:
+                s = cm2score(test_cms[t])
+                rows.append('  %s%.2f%s        %.4f   %.4f    %.4f   %.4f'
+                            % ('       ' if args.tta else '', t, ' *' if t == best_t else '  ',
+                               val_f1[t], s['F1'], s['precision'], s['recall']))
         block = ['[%s] test' % d] + rows
         print('\n'.join(block))
         lines += block
@@ -160,6 +177,12 @@ def main(argv=None):
     for name, vals in summary.items():
         if vals:
             tail.append('  %-12s %.4f' % (name, float(np.mean(vals))))
+    if args.curve:
+        one_t = max(THRESHOLDS, key=lambda t: (np.mean([per_val[d][t] for d in per_val]), -abs(t - 0.5)))
+        one = [(d, cm2score(per_test[d][one_t])['F1']) for d in per_test]
+        tail.append('  %-12s %.4f   (threshold %.2f for every dataset, chosen on the mean val F1; %s)'
+                    % ('one thresh.', float(np.mean([f for _, f in one])), one_t,
+                       ', '.join('%s %.4f' % (d, f) for d, f in one)))
     print('\n'.join(tail))
     lines += tail
     with open(os.path.join(args.run_dir, 'eval_md.txt'), 'a') as f:
