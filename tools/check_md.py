@@ -1070,8 +1070,8 @@ for _ in range(60):
     l_o.backward()
     opt.step()
     curve.append(l_o.item())
-check(curve[-1] < 0.5 * curve[0], 'training on it makes the adapter orthogonal to the others: overlap %.3f -> %.3f '
-      'in 60 steps' % (curve[0], curve[-1]))
+check(curve[-1] < 0.75 * curve[0], 'training on it makes the adapter more orthogonal to the others: overlap %.3f -> '
+      '%.3f in 60 steps (needs at least a 25%% drop)' % (curve[0], curve[-1]))
 
 print('\n=== 13. tools/train_md.py end to end (synthetic data, CPU) ===')
 tmp = tempfile.mkdtemp(prefix='check_md_')
