@@ -81,7 +81,8 @@ about a minute:
    A run with --fusion-res-attention, resumed and rebuilt by tools/eval_md.py.
    A two-dataset run with --att-domain and --adapter-orth, resumed and rebuilt.
    A two-dataset run with --train-fraction 0.5 (subset size, the subset files,
-   the random streams untouched, resume, eval_md.py, refusals).
+   the random streams untouched, resume, eval_md.py, refusals), nested
+   subsets, and the same with --val-every 2.
 """
 import contextlib
 import copy
@@ -1482,6 +1483,27 @@ try:
             except SystemExit:
                 refused_t = True
         check(refused_t, '--train-fraction %s is refused' % bad)
+    small, mid = train_md.train_subset(6096, 0.1, 2333), train_md.train_subset(6096, 0.2, 2333)
+    check(len(small) == 610 and len(mid) == 1219 and set(small) <= set(mid) <= set(picks[6096]),
+          'subsets are nested for one seed: the 10% tiles (610 of WHU) are among the 20% (1219), those among the 45%')
+    epochs_of = lambda text: re.findall(r'^Epoch No\. (\d+):', text, re.M)  # noqa: E731
+    check(epochs_of(logt) == ['1', '2', '3'], 'without --val-every: validated after epochs 1, 2, 3')
+    ve_cmd = frac_cmd + ['--val-every', '2']
+    logv = run(ve_cmd)
+    vdir = os.path.join(tmp, 'results_md_LEVIR-WHU_bn-enc-diff-dec_train0.5_val2_iter_8_lr_0.0005')
+    check(epochs_of(logv) == ['2', '3'] and os.path.isdir(vdir)
+          and 'Checkpoint selection: best mean val F1 over LEVIR, WHU, checked every 2 epochs (and after the last)'
+          in logv and '[WHU] Test :' in logv,
+          'with --val-every 2: validated after epochs 2 and 3 (the last) only; header says so; run folder '
+          '..._train0.5_val2_...')
+    check('=> resumed from' in run(ve_cmd + ['--resume']), 'with --val-every: --resume reloads the run')
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            train_md.parse_args(two + ['--val-every', '0'])
+            refused_v = False
+        except SystemExit:
+            refused_v = True
+    check(refused_v, '--val-every 0 is refused')
 
     # A new run that stops before its first checkpoint removes its run folder; later stops keep it.
     real_epoch = train_md.train_epoch

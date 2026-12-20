@@ -139,7 +139,12 @@ Less training data (--train-fraction F, 0 < F <= 1, default 1)
     weights are the same as a full-data run); val and test stay whole.  The
     kept file names are written to train_subset_<dataset>.txt in the run
     folder.  --max_steps is unchanged, so the run takes as many steps as a
-    full-data run and makes more passes over the smaller set.
+    full-data run and makes more passes over the smaller set.  The subsets
+    are nested for one seed (the 10% tiles are among the 20%, those among
+    the 45%).
+  * Epochs get short, so validating after each one costs more than the
+    training.  --val-every K validates (and picks / saves the checkpoint)
+    every K epochs and after the last one; the run folder gets _val<K>.
 
 Run folder
   * Named after the datasets, the per-dataset parts, the reconstruction weight,
@@ -511,6 +516,8 @@ def run_dir(args):
         tag += '_orth%g' % args.adapter_orth
     if args.train_fraction < 1:
         tag += '_train%g' % args.train_fraction
+    if args.val_every > 1:
+        tag += '_val%d' % args.val_every
     if base_tag(args):
         tag += '_' + base_tag(args)
     if args.seed != DEFAULT_SEED:
@@ -787,9 +794,14 @@ def parse_args(argv=None):
     p.add_argument('--train-fraction', type=float, default=1.0,
                    help='train on this fraction of each dataset\'s train split (a fixed random subset chosen '
                         'from --seed; val and test unchanged; default 1 = all)')
+    p.add_argument('--val-every', type=int, default=1,
+                   help='validate (and pick / save checkpoints) every K epochs and after the last one '
+                        '(default 1 = every epoch); for small --train-fraction, where epochs are short')
     args = p.parse_args(argv)
     if not 0 < args.train_fraction <= 1:
         p.error('--train-fraction must be in (0, 1]')
+    if args.val_every < 1:
+        p.error('--val-every must be >= 1')
     if args.deep_sup and not args.deep_sup_weight > 0:
         p.error('--deep-sup-weight must be > 0')
     if args.aug_rot90 and args.inWidth != args.inHeight:
@@ -935,7 +947,9 @@ def main(argv=None):
     total_rounds = rounds_per_epoch * max_epochs
     print('Schedule: %d rounds/epoch x %d epochs = %d rounds = %d optimizer steps (%d per dataset)'
           % (rounds_per_epoch, max_epochs, total_rounds, total_rounds * len(args.datasets), total_rounds))
-    print('Checkpoint selection: best mean val F1 over %s' % ', '.join(args.datasets))
+    print('Checkpoint selection: best mean val F1 over %s%s' % (
+        ', '.join(args.datasets),
+        ', checked every %d epochs (and after the last)' % args.val_every if args.val_every > 1 else ''))
     print('Run folder: %s' % savedir)
 
     optimizer = torch.optim.Adam(model.parameters(), args.lr, (0.9, 0.99), eps=1e-08, weight_decay=1e-4)
@@ -968,6 +982,8 @@ def main(argv=None):
         config['adapter_orth'] = args.adapter_orth
     if args.train_fraction < 1:  # only then, so earlier runs still resume
         config['train_fraction'] = args.train_fraction
+    if args.val_every > 1:  # likewise
+        config['val_every'] = args.val_every
     # Base-network improvements: only the ones that are on, so earlier runs still resume.
     for key, on, value in (('fuse_sum', args.fuse_sum, True), ('refine', args.refine, True),
                            ('deep_sup_weight', args.deep_sup, args.deep_sup_weight),
@@ -1034,6 +1050,8 @@ def main(argv=None):
                 torch.cuda.empty_cache()
             if epoch == 0:
                 continue  # tools/train.py does not validate after epoch 0
+            if epoch % args.val_every and epoch != max_epochs - 1:
+                continue  # --val-every K: validate (and save) every K epochs and after the last one
 
             val = {d: evaluate(model, loaders[d]['val'], d, device, recon=args.recon) for d in args.datasets}
             mean_f1 = float(np.mean([val[d][1]['F1'] for d in args.datasets]))
